@@ -2,6 +2,7 @@
   "name": "fe-arena",
   "private": true,
   "scripts": {
+    "play:lan": "bash scripts/play-lan.sh",
     "ci": "bash scripts/ci.sh"
   }
 }

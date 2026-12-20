@@ -1,0 +1,26 @@
+name: FE Arena
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: "*/package-lock.json"
+      - run: npm ci --prefix shared
+      - run: npm ci --prefix backend
+      - run: npm ci --prefix frontend
+      - run: npm run ci
+      - name: Play two guest matches against the production build
+        run: |
+          npm start --prefix backend &
+          npm run preview --prefix frontend -- --port 5173 --strictPort &
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:3001/readyz
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:5173/ -o /dev/null
+          CHROMIUM_BIN=$(which google-chrome) node frontend/scripts/duel-smoke.mjs

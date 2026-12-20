@@ -96,6 +96,7 @@ const BaseQuestionSchema = z.object({
   assumptions: z.array(z.string()).min(1),
   provenance: ProvenanceSchema,
   difficulty: z.enum(["intro", "core", "stretch"]),
+  seconds: z.number().int().positive().optional(),
   /** Publishing is a content-policy flag; retired questions remain in history. */
   published: z.boolean().optional(),
   /** Monotonic authored-bank version for forward content revisions. */
@@ -118,6 +119,8 @@ export const CodingProblemSchema = z.object({
 });
 export type CodingProblem = z.infer<typeof CodingProblemSchema>;
 
+const ShortAnswerFormatSchema = z.enum(["numeric-sequence", "c-token"]);
+
 export const QuestionSchema = z.discriminatedUnion("type", [
   BaseQuestionSchema.extend({
     type: z.literal("multiple-choice"),
@@ -133,6 +136,7 @@ export const QuestionSchema = z.discriminatedUnion("type", [
   BaseQuestionSchema.extend({
     type: z.literal("short-answer"),
     answers: z.array(z.string().min(1)).min(1),
+    answerFormat: ShortAnswerFormatSchema.optional(),
   }),
   BaseQuestionSchema.extend({
     type: z.literal("code-output"),
@@ -247,8 +251,10 @@ export type PublicQuestion = {
   type: QuestionType;
   prompt: string;
   difficulty: Question["difficulty"];
+  seconds?: number;
   options?: Array<{ id: string; label: string }>;
   unit?: string;
+  answerFormat?: z.infer<typeof ShortAnswerFormatSchema>;
   language?: "c";
   code?: string;
   items?: Array<{ id: string; label: string }>;
@@ -277,8 +283,10 @@ export const toPublicQuestion = (question: Question): PublicQuestion => {
     prompt: question.prompt,
     difficulty: question.difficulty,
   };
+  if (question.seconds !== undefined) base.seconds = question.seconds;
   if (question.type === "multiple-choice") return { ...base, options: question.options };
   if (question.type === "numeric") return question.unit ? { ...base, unit: question.unit } : base;
+  if (question.type === "short-answer" && question.answerFormat) return { ...base, answerFormat: question.answerFormat };
   if (question.type === "code-output") return { ...base, language: question.language, code: question.code };
   if (question.type === "coding") return { ...base, problem: question.problem };
   if (question.type === "ordered-sequence")
@@ -331,7 +339,7 @@ export const toRevealedQuestion = (question: Question): RevealedQuestion => {
   };
 };
 
-/** User-facing text is normalized without fuzzy grading: every accepted alias is explicit in content. */
+/** Legacy text normalization; grading uses the format of the question. */
 export const normalizeAnswer = (value: string): string =>
   value
     .normalize("NFKC")
@@ -342,58 +350,105 @@ export const normalizeAnswer = (value: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const normalizeSequence = (answer: string[]): string[] => answer.map((item) => normalizeAnswer(item)).filter(Boolean);
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const readNumber = (answer: unknown): number => {
+  if (typeof answer === "number") return answer;
+  if (typeof answer !== "string") return NaN;
+  const value = answer.trim();
+  return DECIMAL.test(value) ? Number(value) : NaN;
+};
+
+const normalizeWhitespace = (value: string): string => value.trim().replace(/\s+/g, " ");
+const trimConsoleWhitespace = (value: string): string => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+const normalizeConsoleOutput = (output: string | string[]): string =>
+  trimConsoleWhitespace(Array.isArray(output) ? output.join("\n") : output)
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => trimConsoleWhitespace(line).replace(/[ \t]+/g, " "))
+    .join("\n");
+
+const REACHABILITY_ANSWERS = new Map([
+  ["true", true],
+  ["yes", true],
+  ["reachable", true],
+  ["connected", true],
+  ["false", false],
+  ["no", false],
+  ["unreachable", false],
+  ["not reachable", false],
+  ["disconnected", false],
+]);
+const readReachability = (answer: QuestionAttempt["answer"]): boolean | undefined => {
+  if (typeof answer === "boolean") return answer;
+  if (typeof answer !== "string") return undefined;
+  return REACHABILITY_ANSWERS.get(normalizeWhitespace(answer).toLowerCase());
+};
+
+const isIdSequence = (
+  answer: QuestionAttempt["answer"],
+  allowedIds: readonly { id: string }[],
+  length: number | undefined,
+): boolean =>
+  Array.isArray(answer) &&
+  answer.length === length &&
+  new Set(answer).size === answer.length &&
+  answer.every((id) => allowedIds.some((entry) => entry.id === id));
+
+/** Accept a complete draft based on the public answer format, without grading it. */
+export const isValidDraft = (question: Question, answer: unknown): boolean => {
+  const parsed = QuestionAttemptSchema.shape.answer.safeParse(answer);
+  if (!parsed.success) return false;
+  const draft = parsed.data;
+  if (question.type === "multiple-choice") return question.options.some(({ id }) => id === draft);
+  if (question.type === "numeric") return Number.isFinite(readNumber(draft));
+  if (question.type === "short-answer") {
+    if (typeof draft !== "string") return false;
+    const text = normalizeWhitespace(draft);
+    if (question.answerFormat === "numeric-sequence") {
+      return text.split(" ").every((token) => Number.isFinite(readNumber(token)));
+    }
+    if (question.answerFormat === "c-token") return /^\S+$/.test(text);
+    return text.length > 0;
+  }
+  if (question.type === "code-output") {
+    return (typeof draft === "string" || Array.isArray(draft)) && normalizeConsoleOutput(draft).length > 0;
+  }
+  if (question.type === "coding") return false;
+  if (question.type === "ordered-sequence") return isIdSequence(draft, question.items, question.answerOrder.length);
+  if (question.operation === "reachability") return readReachability(draft) !== undefined;
+  if (question.operation === "shortest-path") return Number.isInteger(readNumber(draft));
+  const length = question.operation === "adjacency" ? question.adjacentNodes?.length : question.answerOrder?.length;
+  return isIdSequence(draft, question.graph.nodes, length);
+};
+
+const matchesSequence = (answer: QuestionAttempt["answer"], expected: string[]): boolean =>
+  Array.isArray(answer) && answer.length === expected.length && expected.every((item, index) => answer[index] === item);
 
 export const gradeQuestion = (question: Question, attempt: QuestionAttempt): boolean => {
-  if (attempt.questionId !== question.id) return false;
-  if (question.type === "multiple-choice")
-    return typeof attempt.answer === "string" && attempt.answer === question.answer;
+  if (attempt.questionId !== question.id || !isValidDraft(question, attempt.answer)) return false;
+  if (question.type === "multiple-choice") return attempt.answer === question.answer;
   if (question.type === "numeric") {
-    const candidate = typeof attempt.answer === "number" ? attempt.answer : Number(attempt.answer);
-    return Number.isFinite(candidate) && Math.abs(candidate - question.answer) <= question.tolerance;
+    return Math.abs(readNumber(attempt.answer) - question.answer) <= question.tolerance;
   }
   if (question.type === "short-answer") {
     if (typeof attempt.answer !== "string") return false;
-    const normalized = normalizeAnswer(attempt.answer);
-    return question.answers.some((answer) => normalizeAnswer(answer) === normalized);
+    const normalize = question.answerFormat
+      ? normalizeWhitespace
+      : (value: string) => normalizeWhitespace(value).toLocaleLowerCase("en-US");
+    const candidate = normalize(attempt.answer);
+    return question.answers.some((answer) => normalize(answer) === candidate);
   }
   if (question.type === "code-output") {
     if (!Array.isArray(attempt.answer) && typeof attempt.answer !== "string") return false;
-    const candidate = Array.isArray(attempt.answer) ? attempt.answer : attempt.answer.split(/\r?\n/);
-    return normalizeSequence(candidate).join("\n") === normalizeSequence(question.output).join("\n");
+    return normalizeConsoleOutput(attempt.answer) === normalizeConsoleOutput(question.output);
   }
   if (question.type === "coding") return false;
-  if (question.type === "ordered-sequence") {
-    if (!Array.isArray(attempt.answer)) return false;
-    return normalizeSequence(attempt.answer).join("|") === normalizeSequence(question.answerOrder).join("|");
-  }
-  if (question.operation === "bfs-order" || question.operation === "dfs-order") {
-    return (
-      Array.isArray(attempt.answer) &&
-      normalizeSequence(attempt.answer).join("|") === normalizeSequence(question.answerOrder ?? []).join("|")
-    );
-  }
-  if (question.operation === "adjacency") {
-    return (
-      Array.isArray(attempt.answer) &&
-      normalizeSequence(attempt.answer).join("|") === normalizeSequence(question.adjacentNodes ?? []).join("|")
-    );
-  }
-  if (question.operation === "reachability") {
-    if (typeof attempt.answer === "boolean") return attempt.answer === question.reachable;
-    if (typeof attempt.answer !== "string") return false;
-    const normalized = normalizeAnswer(attempt.answer);
-    const yes = ["true", "yes", "reachable", "connected"];
-    const no = ["false", "no", "unreachable", "not reachable", "disconnected"];
-    return question.reachable ? yes.includes(normalized) : no.includes(normalized);
-  }
-  const candidate =
-    typeof attempt.answer === "number"
-      ? attempt.answer
-      : typeof attempt.answer === "string"
-        ? Number(attempt.answer)
-        : NaN;
-  return Number.isInteger(candidate) && candidate === question.distance;
+  if (question.type === "ordered-sequence") return matchesSequence(attempt.answer, question.answerOrder);
+  if (question.operation === "bfs-order" || question.operation === "dfs-order")
+    return matchesSequence(attempt.answer, question.answerOrder ?? []);
+  if (question.operation === "adjacency") return matchesSequence(attempt.answer, question.adjacentNodes ?? []);
+  if (question.operation === "reachability") return readReachability(attempt.answer) === question.reachable;
+  return readNumber(attempt.answer) === question.distance;
 };
 
 export const QUESTION_TIMER_MIN_SECONDS = 30;
@@ -407,12 +462,9 @@ export const DEFAULT_ROUND_COUNT = 5;
 export const MAX_ROUND_COUNT = 5;
 
 export type ScoreBreakdown = { correctness: number; speedBonus: number; total: number };
-export const calculateScore = (correct: boolean, elapsedMs: number, timerMs: number): ScoreBreakdown => {
-  if (!correct) return { correctness: 0, speedBonus: 0, total: 0 };
-  const safeTimer = Math.max(1, timerMs);
-  const safeElapsed = Math.max(0, Math.min(elapsedMs, safeTimer));
-  const speedBonus = Math.round(300 * (1 - safeElapsed / safeTimer));
-  return { correctness: 1000, speedBonus, total: 1000 + speedBonus };
+export const calculateScore = (correct: boolean, _elapsedMs: number, _timerMs: number): ScoreBreakdown => {
+  const points = correct ? 1 : 0;
+  return { correctness: points, speedBonus: 0, total: points };
 };
 
 export const createSeededRandom = (seed: string | number) => {
@@ -482,11 +534,9 @@ export const emptyTopicPerformance = (): TopicPerformance => ({
   score: 0,
   responseMs: 0,
 });
-export const compareScores = (left: MatchScore, right: MatchScore): MatchScore => {
-  if (left.correct !== right.correct) return left.correct > right.correct ? left : right;
-  if (left.total !== right.total) return left.total > right.total ? left : right;
-  if (left.responseMs !== right.responseMs) return left.responseMs < right.responseMs ? left : right;
-  return left;
+export const compareScores = (left: MatchScore, right: MatchScore): MatchScore | null => {
+  if (left.correct === right.correct) return null;
+  return left.correct > right.correct ? left : right;
 };
 
 export const MatchConfigSchema = z.object({
@@ -494,7 +544,7 @@ export const MatchConfigSchema = z.object({
   roundCount: z.number().int().min(1).max(MAX_ROUND_COUNT),
   questionTimerSeconds: z.number().int().min(QUESTION_TIMER_MIN_SECONDS).max(QUESTION_TIMER_MAX_SECONDS),
   /** Mixed playlists may contain curated browser-only coding rounds. */
-  includeCoding: z.boolean().optional(),
+  includeCoding: z.boolean().default(false).optional(),
 });
 export type MatchConfig = z.infer<typeof MatchConfigSchema>;
 
@@ -525,18 +575,13 @@ export const QueueJoinSchema = z.object({
 });
 export const ChatSchema = z.object({ message: z.string().trim().min(1).max(280) });
 export const SubmitSchema = QuestionAttemptSchema;
-export const SoloStartSchema = z.object({
-  topicIds: z.array(TopicIdSchema).min(1).max(TOPICS.length),
-  count: z.number().int().min(1).max(MAX_ROUND_COUNT).default(DEFAULT_ROUND_COUNT),
-  timerSeconds: z
-    .number()
-    .int()
-    .min(QUESTION_TIMER_MIN_SECONDS)
-    .max(QUESTION_TIMER_MAX_SECONDS)
-    .default(DEFAULT_QUESTION_TIMER_SECONDS),
-  /** Solo playlists include browser coding rounds and require a ready runner. */
-  supportsCoding: z.boolean().default(false),
-});
+export const SoloStartSchema = z.union([
+  z.strictObject({ retryIds: z.array(QuestionAttemptSchema.shape.questionId).min(1).max(50) }),
+  z.object({
+    topicIds: z.array(TopicIdSchema).min(1).max(TOPICS.length),
+    count: z.number().int().min(1).max(MAX_ROUND_COUNT).default(DEFAULT_ROUND_COUNT),
+  }),
+]);
 export const AuthUpdateSchema = z.object({ accessToken: z.string().max(8192).nullable() });
 
 export const CodingTestResultSchema = z.object({
@@ -593,8 +638,10 @@ export const PublicQuestionSchema = z.object({
   type: QuestionTypeSchema,
   prompt: z.string().min(1),
   difficulty: z.enum(["intro", "core", "stretch"]),
+  seconds: z.number().int().positive().optional(),
   options: z.array(z.object({ id: z.string().min(1), label: z.string().min(1) })).optional(),
   unit: z.string().optional(),
+  answerFormat: ShortAnswerFormatSchema.optional(),
   language: z.literal("c").optional(),
   code: z.string().min(1).optional(),
   items: z.array(z.object({ id: z.string().min(1), label: z.string().min(1) })).optional(),
@@ -671,6 +718,10 @@ export const MatchPublicStateSchema = z.object({
   /** Browser capability readiness gates the first coding-round timer. */
   codingReady: z.record(z.string(), z.boolean()),
   codingProgress: z.record(z.string(), CodingProgressSchema),
+  ownDraft: z
+    .object({ answer: QuestionAttemptSchema.shape.answer, revision: z.number().int().nonnegative() })
+    .nullable()
+    .optional(),
   submissions: z.record(z.string(), SubmissionPublicSchema),
   scores: z.record(
     z.string(),
@@ -699,21 +750,13 @@ export const SoloStateSchema = z.object({
   phase: z.enum(["QUESTION", "RESULT", "COMPLETE"]),
   question: PublicQuestionSchema.nullable(),
   revealedQuestion: RevealedQuestionSchema.nullable(),
-  questionStartedAt: z.number().nullable(),
-  questionEndsAt: z.number().nullable(),
-  result: z.object({ correct: z.boolean(), score: ScoreBreakdownSchema }).nullable(),
-  topicSummary: z.record(
-    TopicIdSchema,
-    z.object({
-      attempted: z.number().int().nonnegative(),
-      correct: z.number().int().nonnegative(),
-      incorrect: z.number().int().nonnegative(),
-      accuracy: z.number().nonnegative().max(1),
-      score: z.number().nonnegative(),
-      responseMs: z.number().nonnegative(),
-    }),
-  ),
-  runScore: z.number().nonnegative(),
+  result: z.object({ correct: z.boolean(), answer: QuestionAttemptSchema.shape.answer }).nullable(),
+  topicSummary: z.partialRecord(TopicIdSchema, z.object({
+    attempted: z.number().int().nonnegative(),
+    correct: z.number().int().nonnegative(),
+  })),
+  totalQuestions: z.number().int().nonnegative(),
+  unavailableRetryIds: z.array(QuestionAttemptSchema.shape.questionId),
   runCorrect: z.number().int().nonnegative(),
   runTotal: z.number().int().nonnegative(),
 });
@@ -732,13 +775,13 @@ export const ClientEventSchemas = {
   "match:coding-ready": NoPayloadSchema,
   "match:coding-progress": z.object({ status: CodingProgressUpdateSchema }),
   "match:coding-complete": CodingRunResultSchema,
+  "match:draft": QuestionAttemptSchema.extend({ revision: z.number().int().positive() }),
   "match:submit": SubmitSchema,
   "match:reveal-skip": NoPayloadSchema,
   "match:rematch": NoPayloadSchema,
   "chat:send": ChatSchema,
   "solo:start": SoloStartSchema,
   "solo:submit": SubmitSchema,
-  "solo:coding-complete": CodingRunResultSchema,
   "solo:next": NoPayloadSchema,
   "auth:update": AuthUpdateSchema,
 } as const;

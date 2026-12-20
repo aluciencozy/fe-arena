@@ -1,43 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import {
-  ArrowRight,
-  BookOpen,
-  Check,
-  Clock3,
-  Code2,
-  Hash,
-  LockKeyhole,
-  Menu,
-  Radio,
-  ShieldCheck,
-  Users,
-  X,
-} from "lucide-react";
+import { BookOpen, Clock3, Code2 } from "lucide-react";
 import AuthPanel from "@/components/AuthPanel";
 import { AppSettings } from "@/components/AppSettings";
-import { attachAsyncCompletion } from "@/lib/async-completion";
-import { Select } from "@/components/ui/select";
-import { isPrivateCreateResponseForActiveRequest } from "@/lib/private-create";
-import { CODING_CAPABILITY_MESSAGE, isCodingCapabilityAvailable } from "@/lib/coding-capability";
-import { prewarmCWorker } from "@/lib/c-runner";
-import { isDevelopmentBuild } from "@/lib/environment";
-import { DEFAULT_TIMER_SECONDS, formatQuestionTimer, QUESTION_TIMER_OPTIONS } from "@/lib/question-timer";
+import { QueueWarmup } from "@/components/QueueWarmup";
+import { isPrivateCreateResponseForActiveRequest, privateRequestId } from "@/lib/private-create";
 import { connectSocket, socket, socketUrl } from "@/lib/socket";
 import { socketConnectionErrorMessage, socketDisconnectedMessage } from "@/lib/socket-errors";
 import { useGameStore } from "@/store/gameStore";
-import { TOPICS, type MatchConfig, type TopicId } from "../../../shared/domain";
+import {
+  DEFAULT_QUESTION_TIMER_SECONDS,
+  DEFAULT_ROUND_COUNT,
+  PUBLIC_QUEUE_MAX_WAIT_SECONDS,
+  TOPICS,
+  type MatchConfig,
+} from "../../../shared/domain";
 
-const DEFAULT_TOPICS: TopicId[] = [
-  "arrays-memory",
-  "linked-lists",
-  "stacks",
-  "queues",
-  "binary-trees",
-  "sorting",
-  "recursion",
-  "analysis-mathematics",
-];
+const STANDARD_DUEL: MatchConfig = {
+  topicIds: TOPICS.map(({ id }) => id),
+  roundCount: DEFAULT_ROUND_COUNT,
+  questionTimerSeconds: DEFAULT_QUESTION_TIMER_SECONDS,
+};
+const QUEUE_MAX_WAIT_MS = PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1_000;
+const WARMUP_WAIT_MS = 20_000;
 const normalizeCode = (value: string) =>
   value
     .toUpperCase()
@@ -48,49 +33,40 @@ type Notice = { kind: "error" | "info"; text: string } | null;
 type PrivateCreateRequest = { requestId: string; username: string; config: MatchConfig };
 type PrivateCreateAck = { ok: boolean; roomId?: string; error?: string };
 type ActivePrivateCreate = { requestId: string; attempt: number };
+type QueueWaiting = { status: "waiting"; expiresAt: number; queueToken: string };
+type QueueState = QueueWaiting | { status: "expired" | "cancelled" };
+
 export default function Home() {
   const navigate = useNavigate();
   const playerName = useGameStore((state) => state.playerName);
   const setPlayerName = useGameStore((state) => state.setPlayerName);
   const [name, setName] = useState(playerName);
   const [roomCode, setRoomCode] = useState("");
-  const [topics, setTopics] = useState<TopicId[]>(DEFAULT_TOPICS);
-  const [timer, setTimer] = useState(DEFAULT_TIMER_SECONDS);
-  const [view, setView] = useState<"home" | "private" | "join" | "queue">("home");
+  const [inQueue, setInQueue] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
-  const [queueExpiresAt, setQueueExpiresAt] = useState<number | null>(null);
+  const [queue, setQueue] = useState<QueueWaiting | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [privateRequestState, setPrivateRequestState] = useState<"idle" | "waiting" | "timed-out">("idle");
   const [connection, setConnection] = useState<"connecting" | "connected" | "disconnected">(
     socket.connected ? "connected" : "disconnected",
   );
-  const queuedName = useRef<string | null>(null);
-  const queueToken = useRef<string | null>(null);
+  const queueAdmission = useRef<{ username: string; queueToken?: string } | null>(null);
   const pendingPrivateCreate = useRef<PrivateCreateRequest | null>(null);
   const activePrivateCreate = useRef<ActivePrivateCreate | null>(null);
   const privateCreateAttempt = useRef(0);
   const privateAckTimer = useRef<number | null>(null);
-  const queuePrewarmCleanup = useRef<(() => void) | null>(null);
   const validName = name.trim().length > 0;
-  const closeTopicDialog = useCallback(() => setView("home"), []);
   const clearPrivateAckTimer = useCallback(() => {
     if (privateAckTimer.current !== null) {
       window.clearTimeout(privateAckTimer.current);
       privateAckTimer.current = null;
     }
   }, []);
-  const runQueuePrewarm = useCallback((onReady: () => void, onError: (error: unknown) => void) => {
-    queuePrewarmCleanup.current?.();
-    queuePrewarmCleanup.current = attachAsyncCompletion(prewarmCWorker(), onReady, onError);
-  }, []);
   const cancelQueueAdmission = useCallback(() => {
-    queuePrewarmCleanup.current?.();
-    queuePrewarmCleanup.current = null;
-    const wasQueued = Boolean(queuedName.current);
-    queuedName.current = null;
-    queueToken.current = null;
-    if (wasQueued && socket.connected) socket.emit("queue:leave");
+    if (!queueAdmission.current) return;
+    queueAdmission.current = null;
+    if (socket.connected) socket.emit("queue:leave");
   }, []);
   const emitPrivateCreate = useCallback(
     (request: PrivateCreateRequest) => {
@@ -131,11 +107,6 @@ export default function Home() {
     },
     [clearPrivateAckTimer],
   );
-  const config: MatchConfig = useMemo(
-    () => ({ topicIds: topics, roundCount: 5, questionTimerSeconds: timer }),
-    [timer, topics],
-  );
-
   useEffect(() => {
     const created = (payload: { requestId: string; roomId: string; seatId: string; reconnectToken: string }) => {
       if (!isPrivateCreateResponseForActiveRequest(activePrivateCreate.current?.requestId ?? null, payload.requestId))
@@ -149,60 +120,40 @@ export default function Home() {
       navigate(`/room/${payload.roomId}`);
     };
     const queueSeat = (payload: { roomId: string; seatId: string; reconnectToken: string }) => {
-      queuedName.current = null;
-      queueToken.current = null;
+      if (!queueAdmission.current) {
+        // Pairing may have completed on the server just before the player left the queue.
+        socket.emit("room:leave");
+        return;
+      }
+      queueAdmission.current = null;
       useGameStore.getState().setSession(payload.seatId, payload.reconnectToken, payload.roomId);
       navigate(`/room/${payload.roomId}`);
     };
-    const waiting = (payload: { status: string; expiresAt?: number; queueToken?: string }) => {
+    const waiting = (payload: QueueState) => {
+      // Cancellation is applied locally; its server reply can arrive after a new join.
+      if (!queueAdmission.current || payload.status === "cancelled") return;
       if (payload.status === "waiting") {
-        if (payload.queueToken) queueToken.current = payload.queueToken;
+        queueAdmission.current.queueToken = payload.queueToken;
         setNotice(null);
-        setView("queue");
-        setQueueExpiresAt(payload.expiresAt ?? Date.now() + 300_000);
+        setNow(Date.now());
+        setQueue(payload);
       } else {
-        const message =
-          payload.status === "expired"
-            ? "The public queue expired after five minutes. Join the public queue again to retry."
-            : "You left the public queue. Join the public queue again whenever you are ready.";
-        queuedName.current = null;
-        queueToken.current = null;
-        setView("home");
-        setQueueExpiresAt(null);
-        setNotice({ kind: "info", text: message });
+        queueAdmission.current = null;
+        setInQueue(false);
+        setQueue(null);
+        setNotice({ kind: "info", text: "Queue expired. Join again to retry." });
       }
     };
     const onConnect = () => {
       setConnection("connected");
       if (pendingPrivateCreate.current) emitPrivateCreate(pendingPrivateCreate.current);
-      if (queuedName.current) {
-        runQueuePrewarm(
-          () => {
-            if (!queuedName.current || !socket.connected) return;
-            setBusy(false);
-            socket.emit(
-              "queue:join",
-              queueToken.current
-                ? { username: queuedName.current, queueToken: queueToken.current, supportsCoding: true }
-                : { username: queuedName.current, supportsCoding: true },
-            );
-          },
-          (error) => {
-            setBusy(false);
-            setNotice({
-              kind: "error",
-              text: error instanceof Error ? error.message : "The browser C runner could not initialize.",
-            });
-          },
-        );
-      }
+      if (queueAdmission.current) socket.emit("queue:join", queueAdmission.current);
     };
     const onDisconnect = () => {
       setConnection("disconnected");
-      if (pendingPrivateCreate.current) {
+      if (pendingPrivateCreate.current || queueAdmission.current) {
         setNotice({ kind: "error", text: socketDisconnectedMessage(socketUrl) });
       }
-      if (queuedName.current) setNotice({ kind: "error", text: socketDisconnectedMessage(socketUrl) });
     };
     const onConnectError = (reason: unknown) => {
       setConnection("disconnected");
@@ -224,14 +175,10 @@ export default function Home() {
         setBusy(false);
         setPrivateRequestState("idle");
       }
-      if (typeof payload !== "string" && payload.code === "QUEUE_NAME_TAKEN") {
-        queuePrewarmCleanup.current?.();
-        queuePrewarmCleanup.current = null;
-        queuedName.current = null;
-        queueToken.current = null;
-        setBusy(false);
-        setView("home");
-        setQueueExpiresAt(null);
+      if (typeof payload !== "string" && (payload.code === "QUEUE_NAME_TAKEN" || payload.code === "QUEUE_RETRY")) {
+        queueAdmission.current = null;
+        setInQueue(false);
+        setQueue(null);
       }
       setNotice({
         kind: "error",
@@ -256,36 +203,45 @@ export default function Home() {
       socket.off("connect_error", onConnectError);
       socket.off("server:error", failed);
     };
-  }, [cancelQueueAdmission, clearPrivateAckTimer, emitPrivateCreate, navigate, runQueuePrewarm]);
+  }, [cancelQueueAdmission, clearPrivateAckTimer, emitPrivateCreate, navigate]);
+  const expiresAt = queue?.expiresAt;
+  const warmupAt = expiresAt === undefined ? undefined : expiresAt - QUEUE_MAX_WAIT_MS + WARMUP_WAIT_MS;
   useEffect(() => {
-    if (view !== "queue") return;
-    const id = window.setInterval(() => setNow(Date.now()), 500);
-    return () => window.clearInterval(id);
-  }, [view]);
+    if (warmupAt === undefined) return;
+    const tick = () => setNow(Date.now());
+    const countdown = window.setInterval(tick, 1_000);
+    const warmup = window.setTimeout(tick, Math.max(0, warmupAt - Date.now()));
+    return () => {
+      window.clearInterval(countdown);
+      window.clearTimeout(warmup);
+    };
+  }, [warmupAt]);
 
-  const begin = () => {
+  const saveGuest = () => {
     if (!validName) {
       setNotice({ kind: "error", text: "Choose a guest name first." });
       return false;
     }
     setPlayerName(name);
     setNotice(null);
-    connectSocket();
     return true;
   };
   const createPrivate = () => {
-    if (!begin()) return;
+    if (!saveGuest()) return;
     const request = {
-      requestId: crypto.randomUUID(),
+      requestId: privateRequestId(),
       username: name.trim(),
-      config,
+      config: STANDARD_DUEL,
     } satisfies PrivateCreateRequest;
     activePrivateCreate.current = null;
     pendingPrivateCreate.current = request;
     setBusy(true);
     setPrivateRequestState("waiting");
     if (socket.connected) emitPrivateCreate(request);
-    else connectSocket();
+    else {
+      setConnection("connecting");
+      connectSocket();
+    }
   };
   const retryPrivateCreate = () => {
     if (!pendingPrivateCreate.current) return;
@@ -296,401 +252,150 @@ export default function Home() {
   };
   const joinPrivate = (event: React.FormEvent) => {
     event.preventDefault();
-    if (!begin() || roomCode.length !== 6) {
-      if (roomCode.length !== 6) setNotice({ kind: "error", text: "Enter a six-character room code." });
+    if (roomCode.length !== 6) {
+      setNotice({ kind: "error", text: "Enter a six-character room code." });
       return;
     }
+    if (validName) setPlayerName(name);
     navigate(`/room/${roomCode}`);
   };
   const joinQueue = () => {
-    if (!begin()) return;
-    if (!isCodingCapabilityAvailable()) {
-      setNotice({ kind: "error", text: CODING_CAPABILITY_MESSAGE });
-      return;
+    if (queueAdmission.current || !saveGuest()) return;
+    const admission = { username: name.trim() };
+    queueAdmission.current = admission;
+    setInQueue(true);
+    if (socket.connected) socket.emit("queue:join", admission);
+    else {
+      setConnection("connecting");
+      connectSocket();
     }
-    setBusy(true);
-    setNotice({ kind: "info", text: "Preparing the browser C runner before joining the public queue…" });
-    runQueuePrewarm(
-      () => {
-        queuedName.current = name.trim();
-        queueToken.current = null;
-        setBusy(false);
-        setNotice(null);
-        if (socket.connected) socket.emit("queue:join", { username: queuedName.current, supportsCoding: true });
-        setView("queue");
-      },
-      (error) => {
-        setBusy(false);
-        setNotice({
-          kind: "error",
-          text: error instanceof Error ? error.message : "The browser C runner could not initialize.",
-        });
-      },
-    );
   };
   const retryQueue = () => {
-    if (!queuedName.current) return;
-    if (!isCodingCapabilityAvailable()) {
-      setNotice({ kind: "error", text: CODING_CAPABILITY_MESSAGE });
-      return;
-    }
-    setNotice(null);
-    setBusy(true);
+    if (!queueAdmission.current || socket.connected) return;
     setConnection("connecting");
     connectSocket();
-    if (!socket.connected) return;
-    runQueuePrewarm(
-      () => {
-        if (!queuedName.current || !socket.connected) return;
-        setBusy(false);
-        socket.emit("queue:join", { username: queuedName.current, supportsCoding: true });
-      },
-      (error) => {
-        setBusy(false);
-        setNotice({
-          kind: "error",
-          text: error instanceof Error ? error.message : "The browser C runner could not initialize.",
-        });
-      },
-    );
   };
   const leaveQueue = () => {
     cancelQueueAdmission();
-    setView("home");
-    setQueueExpiresAt(null);
+    setInQueue(false);
+    setQueue(null);
+    setNotice(null);
   };
-  const toggleTopic = (id: TopicId) =>
-    setTopics((current) => (current.includes(id) ? current.filter((topic) => topic !== id) : [...current, id]));
-  const queueSeconds = queueExpiresAt ? Math.max(0, Math.ceil((queueExpiresAt - now) / 1000)) : 300;
 
-  if (view === "queue")
+  if (inQueue) {
+    const queueSeconds = expiresAt === undefined ? null : Math.max(0, Math.ceil((expiresAt - now) / 1_000));
     return (
       <Shell>
-        <section className="mx-auto flex max-w-xl flex-col items-center py-24 text-center">
-          <div className="relative grid size-20 place-items-center rounded-full border border-gold/40 bg-gold/10 text-gold">
-            <Radio className="animate-pulse" size={28} />
-          </div>
-          <p className="eyebrow mt-8">public study queue</p>
-          <h1 className="display mt-3 text-4xl">finding a study partner</h1>
-          <p className="mt-4 max-w-md text-muted">
-            The public room uses the published reviewed bank; unpublished intro rows are excluded. It has five rounds
-            and a five-minute question timer.
-          </p>
+        <main className="mx-auto flex max-w-xl flex-col items-center px-5 py-12 text-center sm:py-20">
+          <p className="eyebrow">public study queue</p>
+          <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">Finding a study partner</h1>
           {notice && (
             <p className="mt-5 max-w-xl text-sm text-red-300" role="alert">
               {notice.text}
             </p>
           )}
-          {connection === "connecting" && <p className="mt-3 text-sm text-muted">Connecting to the study server…</p>}
-          {notice && (
+          {connection === "connecting" && (
+            <p className="mt-3 text-sm text-muted" role="status">
+              Connecting to the study server. The server may take a minute to wake up.
+            </p>
+          )}
+          {connection === "disconnected" && (
             <button className="button button-ghost mt-5" onClick={retryQueue}>
               Retry connection
             </button>
           )}
-          <div className="mt-8 flex items-center gap-2 font-mono text-sm text-gold">
-            <Clock3 size={16} /> max wait {Math.floor(queueSeconds / 60)}:{String(queueSeconds % 60).padStart(2, "0")}
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
+            {queueSeconds !== null && (
+              <p className="flex items-center gap-2 font-mono text-sm text-muted">
+                <Clock3 size={16} /> {Math.floor(queueSeconds / 60)}:{String(queueSeconds % 60).padStart(2, "0")} left
+              </p>
+            )}
+            <button className="button button-ghost" onClick={leaveQueue}>
+              Leave queue
+            </button>
           </div>
-          <button className="button button-ghost mt-8" onClick={leaveQueue}>
-            <X size={15} /> leave queue
-          </button>
-        </section>
+          {queue && warmupAt !== undefined && now >= warmupAt && (
+            <QueueWarmup
+              key={queue.queueToken}
+              available={connection === "connected" && notice === null && now < queue.expiresAt}
+            />
+          )}
+        </main>
       </Shell>
     );
+  }
 
   return (
     <Shell>
-      <main className="mx-auto max-w-6xl px-5 pb-20 pt-12 sm:px-8 sm:pt-20">
-        <section className="grid items-end gap-10 lg:grid-cols-[1.2fr_.8fr]">
-          <div>
-            <div className="eyebrow">foundation exam study arena</div>
-            <h1 className="mt-5 max-w-3xl font-mono text-5xl font-bold leading-[.95] tracking-[-.075em] sm:text-7xl">
-              FE Arena study room
-            </h1>
-            <p className="mt-7 max-w-xl text-lg leading-8 text-muted">
-              Practice core computer science foundations with solo drills, private 1v1s, and public study rooms.
-            </p>
-            <div className="mt-9 flex flex-wrap gap-3">
-              <button
-                className="button button-primary"
-                onClick={joinQueue}
-                disabled={busy}
-                aria-describedby={!validName ? "public-queue-validation" : undefined}
-              >
-                <Radio size={16} /> public queue <ArrowRight size={16} />
-              </button>
-              <Link to="/solo" className="button button-ghost">
-                <BookOpen size={16} /> solo practice
-              </Link>
-              {isDevelopmentBuild && (
-                <Link to="/practice/c" className="button button-ghost">
-                  <Code2 size={16} /> C practice lab
-                </Link>
-              )}
-            </div>
-            {!validName && (
-              <p id="public-queue-validation" className="mt-3 text-sm text-muted" role="status">
-                Enter a guest name below before joining the public queue.
-              </p>
-            )}
-            {notice && (
-              <p className={`mt-3 text-sm ${notice.kind === "error" ? "text-red-300" : "text-gold"}`} role="status">
-                {notice.text}
-              </p>
-            )}
-          </div>
-          <div className="gold-grid rounded-2xl border border-gold/20 bg-panel/80 p-6 sm:p-8">
-            <p className="eyebrow text-gold">built for careful practice</p>
-            <div className="mt-7 space-y-5">
-              <Feature
-                icon={<ShieldCheck size={18} />}
-                title="server-graded"
-                text="One locked submission. Correctness is worth 1,000 points."
-              />
-              <Feature
-                icon={<Clock3 size={18} />}
-                title="speed is secondary"
-                text="Earn up to 300 bonus points without letting the clock decide everything."
-              />
-              <Feature
-                icon={<Users size={18} />}
-                title="two seats, stable guests"
-                text="Refresh recovery and a clear 30-second disconnect pause."
-              />
-            </div>
-          </div>
-        </section>
-        <section className="mt-20 grid gap-5 lg:grid-cols-2">
-          <article className="panel p-6 sm:p-8">
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="eyebrow">private 1v1</p>
-                <h2 className="display mt-2 text-3xl">set the room</h2>
-              </div>
-              <LockKeyhole className="text-gold" size={22} />
-            </div>
-            <label className="field-label mt-7" htmlFor="name">
-              guest name
-            </label>
+      <main className="mx-auto max-w-4xl px-5 py-7 sm:px-8 sm:py-12">
+        <h1 className="text-xl font-semibold leading-tight sm:text-3xl">Foundation Exam practice</h1>
+        <div className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+          <section className="panel p-3 sm:p-6">
+            <label className="block text-sm text-muted" htmlFor="name">Guest name</label>
             <input
               id="name"
               className="field mt-2"
               maxLength={24}
+              autoComplete="nickname"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="e.g. pointerPilot"
             />
-            {notice && (
-              <p className={`mt-3 text-sm ${notice.kind === "error" ? "text-red-300" : "text-muted"}`} role="alert">
-                {notice.text}
-              </p>
-            )}
-            {privateRequestState === "timed-out" && (
-              <button className="button button-ghost mt-4 w-full" onClick={retryPrivateCreate}>
-                Retry room creation
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                className="button button-primary"
+                onClick={joinQueue}
+                disabled={busy}
+              >
+                public queue
               </button>
-            )}
-            <div className="mt-7 flex items-center justify-between">
-              <div>
-                <p id="private-timer-label" className="field-label">
-                  question timer
-                </p>
-                <p className="mt-1 text-sm text-muted">{formatQuestionTimer(timer)} · five rounds</p>
-              </div>
-              <Select
-                value={String(timer)}
-                options={QUESTION_TIMER_OPTIONS}
-                onChange={(value) => setTimer(Number(value))}
-                containerClassName="w-auto"
-                buttonClassName="w-auto"
-                ariaLabelledBy="private-timer-label"
-              />
+              <button className="button button-ghost" disabled={busy} onClick={createPrivate}>
+                {busy ? "creating private room…" : "create private room"}
+              </button>
+              {privateRequestState === "timed-out" && (
+                <button className="button button-ghost" onClick={retryPrivateCreate}>Retry room creation</button>
+              )}
             </div>
-            <button
-              className="button button-primary mt-6 w-full"
-              disabled={busy || topics.length === 0}
-              onClick={createPrivate}
-            >
-              <LockKeyhole size={16} /> {busy ? "creating private room…" : "create private room"}
+          </section>
+          <form className="panel p-3 sm:p-6" onSubmit={joinPrivate}>
+            <label className="block text-sm text-muted" htmlFor="code">Room code</label>
+            <input
+              id="code"
+              className="field mt-2 font-mono uppercase tracking-widest"
+              maxLength={6}
+              value={roomCode}
+              onChange={(event) => setRoomCode(normalizeCode(event.target.value))}
+              placeholder="ABC123"
+            />
+            <button className="button button-ghost mt-4" disabled={busy}>
+              join private room
             </button>
-            <button
-              className="mt-4 flex w-full items-center justify-center gap-2 text-sm text-muted underline-offset-4 hover:text-gold hover:underline"
-              onClick={() => setView("private")}
-            >
-              <Menu size={15} /> configure topic pool ({topics.length}/12)
-            </button>
-          </article>
-          <article className="panel p-6 sm:p-8">
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="eyebrow">join a friend</p>
-                <h2 className="display mt-2 text-3xl">enter a code</h2>
-              </div>
-              <Hash className="text-gold" size={22} />
-            </div>
-            <form onSubmit={joinPrivate}>
-              <label className="field-label mt-7" htmlFor="code">
-                six-character room code
-              </label>
-              <input
-                id="code"
-                className="field mt-2 text-center font-mono uppercase tracking-[.25em]"
-                maxLength={6}
-                value={roomCode}
-                onChange={(event) => setRoomCode(normalizeCode(event.target.value))}
-                placeholder="ABC123"
-              />{" "}
-              <button className="button button-ghost mt-6 w-full">
-                <ArrowRight size={16} /> join private room
-              </button>
-            </form>
-            <div className="mt-10 border-t border-line pt-5 text-sm text-muted">
-              <button className="flex items-center gap-2 hover:text-gold" onClick={() => setView("private")}>
-                <Menu size={15} /> review topics and room settings
-              </button>
-            </div>
-          </article>
-        </section>
-        <section className="mt-16 flex flex-wrap items-center justify-between gap-4 border-t border-line pt-6 text-sm text-muted">
-          <span>12 topic families · original prompts · seven answer types</span>
-          <span>Not affiliated with or endorsed by UCF.</span>
-        </section>
-        {view === "private" && (
-          <TopicDialog
-            topics={topics}
-            toggleTopic={toggleTopic}
-            timer={timer}
-            setTimer={setTimer}
-            close={closeTopicDialog}
-          />
-        )}
+          </form>
+        </div>
+        {notice ? (
+          <p className={`mt-3 text-sm ${notice.kind === "error" ? "text-red-300" : "text-muted"}`} role="status">
+            {notice.text}
+          </p>
+        ) : privateRequestState === "waiting" && connection === "connecting" ? (
+          <p className="mt-3 text-sm text-muted" role="status">
+            Connecting to the study server. The server may take a minute to wake up.
+          </p>
+        ) : null}
+        <nav className="mt-5 flex flex-wrap gap-2" aria-label="Solo study">
+          <Link to="/solo" className="button button-ghost">
+            <BookOpen size={16} /> solo practice
+          </Link>
+          <Link to="/practice/c" className="button button-ghost">
+            <Code2 size={16} /> C sandbox
+          </Link>
+        </nav>
+        <footer className="mt-8 border-t border-line pt-4 text-xs text-muted">
+          Not affiliated with or endorsed by UCF.
+        </footer>
       </main>
     </Shell>
   );
 }
 
-const Feature = ({ icon, title, text }: { icon: React.ReactNode; title: string; text: string }) => (
-  <div className="flex gap-3">
-    <span className="mt-0.5 text-gold">{icon}</span>
-    <div>
-      <p className="font-semibold">{title}</p>
-      <p className="mt-1 text-sm leading-6 text-muted">{text}</p>
-    </div>
-  </div>
-);
-const TopicDialog = ({
-  topics,
-  toggleTopic,
-  timer,
-  setTimer,
-  close,
-}: {
-  topics: TopicId[];
-  toggleTopic: (id: TopicId) => void;
-  timer: number;
-  setTimer: (timer: number) => void;
-  close: () => void;
-}) => {
-  const dialogRef = useRef<HTMLElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        close();
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
-        "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])",
-      );
-      if (!focusable?.length) return;
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      previousFocus?.focus();
-    };
-  }, [close]);
-  return (
-    <div
-      className="fixed inset-0 z-50 grid place-items-center bg-black/80 p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="topic-dialog-title"
-      aria-describedby="topic-dialog-description"
-    >
-      <section ref={dialogRef} className="panel max-h-[90vh] w-full max-w-2xl overflow-y-auto p-6 sm:p-8">
-        <div className="flex items-start justify-between">
-          <div>
-            <p className="eyebrow text-gold">host controls</p>
-            <h2 id="topic-dialog-title" className="display mt-2 text-3xl">
-              choose your syllabus
-            </h2>
-            <p id="topic-dialog-description" className="mt-3 text-sm text-muted">
-              Guests see the selected pool. Public queue always uses all reviewed topics.
-            </p>
-          </div>
-          <button
-            ref={closeRef}
-            type="button"
-            className="icon-button"
-            onClick={close}
-            aria-label="Close topic settings"
-          >
-            <X size={17} />
-          </button>
-        </div>
-        <div className="mt-7 flex items-center justify-between gap-4 border-y border-line py-4">
-          <div>
-            <p id="topic-dialog-timer-label" className="field-label">
-              question timer
-            </p>
-            <p className="mt-1 text-sm text-muted">{formatQuestionTimer(timer)} · five rounds</p>
-          </div>
-          <Select
-            value={String(timer)}
-            options={QUESTION_TIMER_OPTIONS}
-            onChange={(value) => setTimer(Number(value))}
-            containerClassName="w-auto"
-            buttonClassName="w-auto"
-            ariaLabelledBy="topic-dialog-timer-label"
-          />
-        </div>
-        <div className="mt-7 grid gap-2 sm:grid-cols-2">
-          {TOPICS.map((topic) => {
-            const selected = topics.includes(topic.id);
-            return (
-              <button
-                key={topic.id}
-                type="button"
-                className={`topic-chip ${selected ? "topic-chip-active" : ""}`}
-                aria-pressed={selected}
-                onClick={() => toggleTopic(topic.id)}
-              >
-                <span>{topic.label}</span>
-                {selected && <Check size={15} aria-hidden="true" />}
-              </button>
-            );
-          })}
-        </div>
-        <button type="button" className="button button-primary mt-7 w-full" onClick={close}>
-          <Check size={16} /> save topic pool
-        </button>
-      </section>
-    </div>
-  );
-};
 const Shell = ({ children }: { children: React.ReactNode }) => (
   <div className="min-h-screen bg-ink text-cream">
     <header className="mx-auto flex max-w-7xl items-center justify-between border-b border-line px-5 py-5 sm:px-8">

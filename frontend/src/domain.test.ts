@@ -6,25 +6,35 @@ import {
   normalizeAnswer,
   selectSeededQuestions,
   toPublicQuestion,
+  toRevealedQuestion,
   type Question,
 } from "../../shared/domain";
 import { GRAPH_NODE_RADIUS, graphEdgePoints } from "./lib/graph";
 
 test("frontend consumes the shared public-view and grading contract", () => {
   assert.equal(normalizeAnswer("  FIFO! "), "fifo");
-  assert.equal(calculateScore(true, 0, 300_000).total, 1300);
-  const publicView = toPublicQuestion({
+  assert.equal(calculateScore(true, 0, 300_000).total, 1);
+  const question = {
     id: "q-ui-contract",
     topicId: "stacks",
     type: "short-answer",
     difficulty: "intro",
     prompt: "Name the structure used for LIFO access.",
     answers: ["stack"],
+    seconds: 60,
     explanation: "A stack is LIFO.",
     assumptions: ["Standard terminology."],
     provenance: { source: "FE Arena", note: "Contract fixture." },
-  });
-  assert.equal("answer" in publicView, false);
+  } satisfies Question;
+  const publicView = toPublicQuestion(question);
+  assert.equal(publicView.seconds, 60);
+  for (const field of ["answer", "answers", "explanation", "assumptions", "provenance"]) {
+    assert.equal(field in publicView, false, field);
+  }
+  const revealed = toRevealedQuestion(question);
+  assert.equal(revealed.prompt, question.prompt);
+  assert.deepEqual(revealed.provenance, question.provenance);
+  assert.deepEqual(revealed.answer, question.answers);
 });
 
 test("public queue never grants host controls to either seated player", () => {

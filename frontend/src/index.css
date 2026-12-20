@@ -1,5 +1,4 @@
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/geist-mono";
+@import "@fontsource-variable/jetbrains-mono";
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
@@ -7,8 +6,8 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-sans: "Geist Variable", sans-serif;
-  --font-mono: "Geist Mono Variable", monospace;
+  --font-sans: "JetBrains Mono Variable", monospace;
+  --font-mono: "JetBrains Mono Variable", monospace;
   --color-ink: var(--ink);
   --color-panel: var(--panel);
   --color-cream: var(--cream);
@@ -65,7 +64,7 @@ body,
   color: var(--cream);
 }
 body {
-  font-family: "Geist Variable", sans-serif;
+  font-family: "JetBrains Mono Variable", monospace;
 }
 button,
 input,
@@ -85,7 +84,7 @@ button:disabled {
   color: var(--ink);
 }
 .display {
-  font-family: "Geist Mono Variable", monospace;
+  font-family: "JetBrains Mono Variable", monospace;
   font-weight: 700;
   letter-spacing: -0.075em;
   text-transform: lowercase;
@@ -93,7 +92,7 @@ button:disabled {
 .eyebrow {
   color: var(--muted);
   font:
-    600 10px/1.2 "Geist Mono Variable",
+    600 10px/1.2 "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -174,7 +173,7 @@ button:disabled {
 .field-label {
   color: var(--muted);
   font:
-    600 10px/1.2 "Geist Mono Variable",
+    600 10px/1.2 "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -187,7 +186,7 @@ button:disabled {
   color: #f4d58b;
   padding: 16px;
   font:
-    13px/1.7 "Geist Mono Variable",
+    13px/1.7 "JetBrains Mono Variable",
     monospace;
   white-space: pre;
   tab-size: 2;
@@ -218,7 +217,7 @@ button:disabled {
 .graph-svg text {
   fill: var(--cream);
   font:
-    600 4px "Geist Mono Variable",
+    600 4px "JetBrains Mono Variable",
     monospace;
   text-anchor: middle;
 }
@@ -226,7 +225,7 @@ button:disabled {
   margin: 4px 4px 0;
   color: var(--muted);
   font:
-    600 10px "Geist Mono Variable",
+    600 10px "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -241,7 +240,7 @@ button:disabled {
   border-radius: 7px;
   padding: 10px 16px;
   font:
-    600 12px "Geist Mono Variable",
+    600 12px "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.02em;
   text-transform: lowercase;
@@ -297,7 +296,7 @@ button:disabled {
   background: var(--panel);
   padding: 9px 12px;
   font:
-    600 11px "Geist Mono Variable",
+    600 11px "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.14em;
 }
@@ -350,7 +349,7 @@ button:disabled {
   border-radius: 4px;
   color: var(--gold);
   font:
-    600 11px "Geist Mono Variable",
+    600 11px "JetBrains Mono Variable",
     monospace;
 }
 .status-pill,
@@ -365,7 +364,7 @@ button:disabled {
   padding: 5px 8px;
   color: var(--muted);
   font:
-    600 9px "Geist Mono Variable",
+    600 9px "JetBrains Mono Variable",
     monospace;
   letter-spacing: 0.08em;
   text-overflow: ellipsis;
@@ -394,7 +393,7 @@ button:disabled {
   padding: 10px 12px;
   color: var(--gold);
   font:
-    600 14px "Geist Mono Variable",
+    600 14px "JetBrains Mono Variable",
     monospace;
 }
 .timer-hot {
@@ -415,7 +414,7 @@ button:disabled {
   padding: 2px 4px;
   color: var(--ink);
   font:
-    700 9px "Geist Mono Variable",
+    700 9px "JetBrains Mono Variable",
     monospace;
 }
 .notice-error,

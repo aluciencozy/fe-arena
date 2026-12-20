@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Editor from "@monaco-editor/react";
-import { ArrowLeft, Check, CircleAlert, Clock3, Code2, Play, RotateCcw } from "lucide-react";
+import { ArrowLeft, Check, CircleAlert, Play, RotateCcw } from "lucide-react";
 import { Link } from "react-router-dom";
 import { CODING_PROBLEMS } from "../../../shared/coding-problems";
 import {
@@ -11,7 +11,7 @@ import {
   type CRunnerStatus,
 } from "@/lib/c-runner";
 import { AppSettings } from "@/components/AppSettings";
-import { CRunnerProgress } from "@/components/CRunnerProgress";
+import { CRunnerStatusLine } from "@/components/CRunnerStatusLine";
 import { Select } from "@/components/ui/select";
 import { CODING_CAPABILITY_MESSAGE, isCodingCapabilityAvailable } from "@/lib/coding-capability";
 
@@ -76,36 +76,15 @@ export default function CPractice() {
           <Link to="/" className="inline-flex items-center gap-2 text-sm text-muted hover:text-gold">
             <ArrowLeft size={15} /> home
           </Link>
-          <span className="status-pill status-good">
-            <Code2 size={12} /> C practice
-          </span>
+          <h1 className="text-xl font-semibold">C sandbox</h1>
         </div>
         <section className="mt-10 grid gap-6 lg:grid-cols-[minmax(0,.75fr)_minmax(0,1.25fr)]">
           <aside className="space-y-5">
-            <div>
-              <p className="eyebrow text-gold">practice lab</p>
-              <h1 className="display mt-3 text-5xl">FE Arena C practice</h1>
-              <p className="mt-4 leading-7 text-muted">
-                Practice reviewed C function bodies with a locked signature and test harness.
-              </p>
-            </div>
             <ProblemPicker problemId={problem.id} onChange={chooseProblem} disabled={running} />
             <article className="panel p-5 sm:p-6">
-              <p className="eyebrow">prompt</p>
-              <h2 className="mt-3 text-xl font-semibold">{problem.title}</h2>
+              <h2 className="text-lg font-semibold">{problem.title}</h2>
               <p className="mt-3 text-sm leading-7 text-muted">{problem.description}</p>
-              <p className="field-label mt-6">locked function signature</p>
-              <code className="code-editor mt-2 block whitespace-pre-wrap text-sm">{problem.functionSignature}</code>
-              <p className="field-label mt-6">starter code</p>
-              <pre className="code-editor mt-2 max-h-48 overflow-auto text-xs text-muted">{problem.starterCode}</pre>
             </article>
-            <div className="notice-info">
-              <Clock3 size={16} className="mt-0.5 shrink-0" />
-              <span>
-                The compiler prepares while this page loads. The first run can take around 30 seconds; later runs reuse
-                the prepared environment. Startup, compilation, and execution each have a 30-second limit.
-              </span>
-            </div>
           </aside>
           <section className="min-w-0">
             {!capabilityReady && (
@@ -114,13 +93,12 @@ export default function CPractice() {
                 <span>{CODING_CAPABILITY_MESSAGE} Reload the lab before running code.</span>
               </div>
             )}
-            <CRunnerProgress status={workerStatus} error={prewarmError} onRetry={startPrewarm} />
+            {capabilityReady && !outcome && (
+              <CRunnerStatusLine status={workerStatus} error={prewarmError} onRetry={startPrewarm} active={running} />
+            )}
             <div className="panel overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
-                <div>
-                  <p className="eyebrow">editable function body</p>
-                <p className="mt-1 text-xs text-muted">Only the function body is editable.</p>
-                </div>
+                <p className="eyebrow">Function body</p>
                 <button className="button button-ghost px-3 py-2 text-xs" onClick={reset} disabled={running}>
                   <RotateCcw size={14} /> reset starter
                 </button>
@@ -138,6 +116,7 @@ export default function CPractice() {
                 options={{
                   minimap: { enabled: false },
                   fontSize: 14,
+                  fontFamily: '"JetBrains Mono Variable", monospace',
                   lineNumbers: "on",
                   padding: { top: 16, bottom: 16 },
                   scrollBeyondLastLine: false,
@@ -217,9 +196,6 @@ const RunnerOutput = ({ outcome }: { outcome: CExecutionOutcome }) => {
                     ? "all tests passed"
                     : "tests need attention"}
           </h2>
-          {!successful && (
-            <p className="mt-2 text-xs text-muted">Edit the function body and run tests again to retry.</p>
-          )}
         </div>
       </div>
       {outcome.tests.length > 0 && (
@@ -235,8 +211,8 @@ const RunnerOutput = ({ outcome }: { outcome: CExecutionOutcome }) => {
           ))}
         </div>
       )}
-      <OutputBlock label="stdout" value={outcome.stdout} />
-      <OutputBlock label="compiler / runtime output" value={outcome.stderr} />
+      {outcome.stdout && <OutputBlock label="stdout" value={outcome.stdout} />}
+      {outcome.stderr && <OutputBlock label="compiler / runtime output" value={outcome.stderr} />}
     </section>
   );
 };
@@ -244,7 +220,7 @@ const RunnerOutput = ({ outcome }: { outcome: CExecutionOutcome }) => {
 const OutputBlock = ({ label, value }: { label: string; value: string }) => (
   <div className="border-t border-line p-5">
     <p className="field-label">{label}</p>
-    <pre className="code-editor mt-2 min-h-12 whitespace-pre-wrap text-xs text-muted">{value || "(empty)"}</pre>
+    <pre className="code-editor mt-2 whitespace-pre-wrap text-xs text-muted">{value}</pre>
   </div>
 );
 

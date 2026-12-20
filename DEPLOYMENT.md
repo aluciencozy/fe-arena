@@ -1,46 +1,25 @@
-# FE Arena deployment preparation
+# Free beta deployment
 
-This document prepares deployable artifacts; it does **not** deploy FE Arena, apply Supabase migrations, configure Auth, or handle production credentials.
+Use a single long-lived Node process for Socket.IO. Rooms, timers, draft answers, queue and reconnect tokens live in that process; replacing it ends live games. No Supabase credentials are required for guest play.
 
-## Automated code preparation
+## Render Free
 
-1. Build the static client: `cd frontend && npm ci && npm run lint && npm run build`.
-2. Install and start the API with Node.js 20+: `cd backend && npm ci && npm start`.
-3. Serve `frontend/dist` from a static host. The backend is a long-running Node process and must not be replaced by a static function: live rooms, queues, reconnects, and matches remain in memory for this MVP.
-4. Configure the backend health checks as `GET /healthz` (process liveness) and `GET /readyz` (question-bank, persistence, and outbox readiness). `/readyz` reports liveness, question-bank readiness, persistence mode, and outbox status separately; question-bank readiness requires all seven published question types, at least one published browser coding fixture, and at least five published noncoding questions for the default five-round playable run. It includes a safe `fallback` persistence mode when Supabase is intentionally omitted and returns HTTP 503 whenever question-bank or persistence readiness is unavailable, or a configured outbox is still starting/degraded; intentional in-memory fallback is also not ready in production.
+Create a free web service rooted at the repository root with Node 24. Build with `npm ci --prefix shared && npm ci --prefix backend`. Start with `npm start --prefix backend`. Configure:
 
-Solo practice, public queue, and coding-enabled private rounds require cross-origin isolation for the Wasmer SDK. The development-only C practice route uses the same headers when it is enabled locally. The frontend static host must send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on frontend responses, including the HTML, JavaScript, and WebAssembly assets. Vite dev and preview servers set these headers automatically, and `frontend/public/_headers` supplies them for static hosts that support the `_headers` convention. Configure equivalent response headers for other hosts and verify `window.crossOriginIsolated === true` before enabling browser coding traffic. The app also requires a successful browser-worker prewarm before Solo or public queue admission and before a coding-enabled private match starts. Keep cross-origin API and Wasmer registry responses CORS-compatible with the frontend origin.
+- `NODE_ENV=production`, platform-provided `PORT`, and `FRONTEND_ORIGINS=https://<site>.pages.dev` (exact HTTPS origin, no path).
+- `TRUST_PROXY` set to the verified proxy hop count. Forward WebSocket upgrades, polling GET/POST and the original Origin header. Do not cache Socket.IO or API traffic.
+- Use `/healthz` for liveness. `/readyz` reports the active bank, persistence and outbox. An intentionally guest-only service is ready with the complete bundled bank. A degraded configured outbox returns 503.
 
-No secret is needed for a guest-only local or CI run. Backend startup prints only non-secret mode, configured frontend origins, port, proxy, persistence mode, guest-gameplay, and Auth diagnostics.
+Free instances sleep when idle; a cold start can take about a minute. Check current limits before enabling public traffic. Keep paid overages disabled. Do not provision extra replicas without moving shared live state out of process.
 
-## Backend environment
+## Cloudflare Pages
 
-Copy `backend/.env.example` into the hosting platform's secret/environment configuration (never commit a populated file):
+Build from the repository root with Node 24: `npm ci --prefix shared && npm ci --prefix frontend && npm run build --prefix frontend`. Publish `frontend/dist`. Set `VITE_SOCKET_URL` to the Render HTTPS origin before building. Verify direct `/room/ABC123` navigation serves the app. Preserve `frontend/public/_headers` for cross-origin isolation in the C sandbox.
 
-- `NODE_ENV=production`
-- `PORT` set to the platform-provided port
-- `FRONTEND_ORIGINS` as comma-separated exact `https://` browser origins; wildcard and HTTP origins are rejected in production
-- `TRUST_PROXY` set deliberately to the hosting proxy's boolean or hop count
-- Optional, but required together for persistence/question loading: `SUPABASE_URL` and `SUPABASE_SECRET_KEY`
-- Optional Auth verification: `SUPABASE_PUBLISHABLE_KEY` with `SUPABASE_URL`
+Verify `/readyz`, two separate guest contexts, copy/join, reconnect, public ready-up, solo retry and a sandbox run. Run `ROOM_TEST_ORIGIN=https://<site>.pages.dev node frontend/scripts/duel-smoke.mjs` with Chromium installed.
 
-`SUPABASE_SECRET_KEY` is server-only. It must never be put in `frontend/.env`, a `VITE_*` variable, browser storage, a client event, a log, or a public health response.
+## Optional Supabase
 
-## Reverse proxy and WebSockets
+Keep `SUPABASE_SECRET_KEY` exclusively in backend secrets with `SUPABASE_URL`. For authentication set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` on Pages and the matching `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` on Render. Configure Auth redirects and verify private history with two accounts.
 
-Forward both HTTP and WebSocket upgrade traffic to the same backend process and preserve the `Origin` header. Use the frontend origin in `FRONTEND_ORIGINS`, not the proxy's internal address. Keep connection affinity/stickiness if the platform runs more than one backend: live state is in process memory and this MVP has no shared Socket.IO adapter. Forward `X-Forwarded-For` only through a trusted proxy and set `TRUST_PROXY` to match that topology; an incorrect value weakens IP-based rate controls.
-
-Socket.IO uses WebSocket first with polling fallback on its existing path. A proxy must allow `GET`/`POST` requests and `Upgrade: websocket` for Socket.IO polling/websocket traffic so the fallback remains available when upgrades fail. Do not cache `/healthz`, `/readyz`, API responses, or Socket.IO traffic.
-
-## Captain-owned production steps (not performed by this PR)
-
-The captain/hosting owner must, after review and merge:
-
-1. Create the hosting projects, choose regions/resources, configure the static frontend and Node start command, and set DNS/TLS certificates.
-2. Store environment secrets in the hosting provider's secret manager and rotate them according to the provider's policy. Verify logs redact environment values.
-3. Create/select the Supabase project, apply the ordered migrations in `supabase/migrations/` (including account history), and run the reviewed question seed through the approved production migration workflow.
-4. Configure Supabase Auth providers and Site URL/redirect URL allowlists for the deployed frontend. Guest play needs no Auth provider.
-5. Configure uptime checks for `/healthz` and `/readyz`, alerting, log retention/redaction, resource limits, restart policy, and WebSocket/connection metrics.
-6. Perform a staged smoke test for guest private rooms, public queue, solo practice, reconnect, and optional authenticated history before opening traffic.
-
-This branch performs none of those hosting, DNS, TLS, credential, provider, migration, seed, login, or production-monitoring actions.
+Review ordered migrations under `supabase/migrations` against the target before applying changes. `npm run seed:questions --prefix backend` upserts only the reviewed items. It does not purge earlier submissions or questions. The server falls back to bundled questions if hosted rows are missing, stale or unavailable. See [persistence](backend/PERSISTENCE.md) for the account and outbox boundaries.

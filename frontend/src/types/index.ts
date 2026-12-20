@@ -38,6 +38,7 @@ export type SubmissionPublic = {
   answer: PublicAnswer | null;
 };
 export type RoundHistory = { round: number; question: RevealedQuestion; submissions: Record<string, SubmissionPublic> };
+export type SavedDraft = { answer: QuestionAttempt["answer"]; revision: number };
 export type MatchPublicState = {
   roomId: string;
   source: MatchSource;
@@ -46,6 +47,7 @@ export type MatchPublicState = {
   roundIndex: number;
   totalRounds: number;
   question: PublicQuestion | null;
+  ownDraft: SavedDraft | null;
   revealedQuestion: RevealedQuestion | null;
   questionStartedAt: number | null;
   questionEndsAt: number | null;

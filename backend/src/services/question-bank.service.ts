@@ -1,9 +1,8 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { isDeepStrictEqual } from "node:util";
 import {
-  DEFAULT_ROUND_COUNT,
   QuestionSchema,
   selectSeededQuestions,
-  TOPICS,
   toPublicQuestion,
   toRevealedQuestion,
   type PublicQuestion,
@@ -11,10 +10,13 @@ import {
   type RevealedQuestion,
   type TopicId,
 } from "../../../shared/domain.js";
-import { QUESTION_BANK, validateQuestionBank } from "../data/questions.js";
+import { validateQuestionBank } from "../data/questions.js";
+import { pilotC } from "../data/pilot-c.js";
+import { pilotDSA, pilotMath } from "../data/pilot-dsa.js";
 
-const reviewedQuestions = validateQuestionBank(QUESTION_BANK);
-export const MIN_PLAYABLE_NONCODING_QUESTIONS = DEFAULT_ROUND_COUNT;
+const reviewedQuestions = validateQuestionBank(
+  [...pilotC, ...pilotDSA, ...pilotMath].map((q) => ({ version: 1, ...q })),
+);
 
 const LEGACY_C_CODE: Record<string, string> = {
   "q-array-c-output": `int a[3] = {2, 4, 6};
@@ -196,15 +198,23 @@ export const loadQuestionRepository = async (
     createClient(environment.SUPABASE_URL!.trim(), environment.SUPABASE_SECRET_KEY!.trim(), {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     });
-  const { data, error } = await supabase
-    .from("question_bank")
-    .select("*")
-    .eq("published", true)
-    .order("id", { ascending: true });
-  if (error) throw new Error(`Supabase question-bank load failed: ${error.message}`);
-  const questions = (data ?? []).map((row) => questionFromRow(row as QuestionBankRow));
-  if (!questions.length) throw new Error("Supabase question-bank load returned no published reviewed questions.");
-  return new SupabaseQuestionRepository(questions);
+  try {
+    const { data, error } = await supabase
+      .from("question_bank")
+      .select("*")
+      .eq("published", true)
+      .in("id", reviewedQuestions.map((q) => q.id))
+      .abortSignal(AbortSignal.timeout(5000))
+      .order("id", { ascending: true });
+    if (!error && data?.length === reviewedQuestions.length) {
+      const repository = new SupabaseQuestionRepository(data.map((row) => questionFromRow(row as QuestionBankRow)));
+      if (reviewedQuestions.every((q) => isDeepStrictEqual(repository.get(q.id), q))) return repository;
+    }
+  } catch {
+    // A stale schema, invalid content or unavailable network must not block guest play.
+  }
+  console.warn("Hosted question bank unavailable or out of sync. Using the bundled review set.");
+  return inMemoryQuestionRepository;
 };
 
 /** The match and solo services use this live binding; startup swaps it after the DB load. */
@@ -216,22 +226,9 @@ export const setQuestionRepository = (repository: QuestionRepository) => {
 export const isQuestionBankReady = (
   repository: Pick<QuestionRepository, "select" | "list"> = questionRepository,
 ) => {
-  const requiredTypes = new Set<Question["type"]>([
-    "multiple-choice",
-    "numeric",
-    "short-answer",
-    "code-output",
-    "ordered-sequence",
-    "graph",
-    "coding",
-  ]);
   const published = repository.list();
-  const publishedTypes = new Set(published.map((question) => question.type));
-  const hasTypeCoverage = [...requiredTypes].every((type) => publishedTypes.has(type));
-  const hasPlayableNoncodingQuestions =
-    repository.select("readyz", MIN_PLAYABLE_NONCODING_QUESTIONS, TOPICS.map((topic) => topic.id), false).length >=
-    MIN_PLAYABLE_NONCODING_QUESTIONS;
-  return hasTypeCoverage && hasPlayableNoncodingQuestions;
+  return published.length === reviewedQuestions.length &&
+    reviewedQuestions.every((q) => published.some((item) => item.id === q.id));
 };
 
 export const publicQuestion = (question: Question): PublicQuestion => toPublicQuestion(question);

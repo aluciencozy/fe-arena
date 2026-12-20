@@ -8,8 +8,8 @@
 
 ## Publication and retirement
 
-The source bank remains append-only. `backend/src/data/questions.ts` marks all legacy `intro` prompts as `published: false` while retaining their IDs and answers. The loader and deterministic selector exclude unpublished rows; the Supabase seed upserts the structured repository bank and retires legacy `q-fe-*` rows without deleting them. New reviewed core/stretch prompts are version 2 and published. The forward migration `202603080007_question_bank_publishing_policy.sql` adds the monotonic `version` column and preserves all existing rows.
+Only the reviewed pilot set is eligible for new matches, warmups and solo practice. Existing rows and legacy fixtures remain available for history and tests. The server accepts the hosted copy only if the entire set matches the reviewed version. A paused, partial or stale database falls back to the bundled set. Never publish by toggling a flag on an unreviewed row.
 
 ## Research boundary
 
-The public UCF Foundation Exam solution PDFs (Aug 2022 through May 2026) are used only to calibrate recurring topic families and expected difficulty. FE Arena content uses independent wording, values, code, graphs, explanations, and answer data; it does not reproduce exam text, diagrams, constructions, or answer keys and makes no affiliation or equivalence claim.
+Adapt the reasoning of recent released UCF exams with independent wording, inputs, solutions and code. Cite the official paper, date, section and problem in the reveal. Each question requires a blind solve, format and ambiguity review, a worked answer, an estimated time, and positive and negative grading tests. Explain distractors by the mistakes that produce them.

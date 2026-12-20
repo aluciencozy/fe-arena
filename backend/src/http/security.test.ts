@@ -24,11 +24,11 @@ test("health and readiness expose state without configuration details", async ()
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { status: "ok" });
     const readiness = await fetch(`${base}/readyz`);
-    assert.equal(readiness.status, 503);
+    assert.equal(readiness.status, 200);
     assert.deepEqual(await readiness.json(), {
-      status: "not_ready",
+      status: "ready",
       liveness: { status: "ok" },
-      questionBank: { status: "ready", mode: "in-memory-fallback", publishedQuestions: 187 },
+      questionBank: { status: "ready", mode: "in-memory-fallback", publishedQuestions: 10 },
       persistence: { status: "fallback", configured: false, guestGameplay: true, outbox: "not-configured" },
     });
   } finally {

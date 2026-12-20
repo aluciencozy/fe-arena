@@ -3,6 +3,7 @@ import type { MatchPublicState, RoomState } from "@/types";
 
 const NAME_KEY = "fe-arena-guest-name";
 const TOKEN_KEY = "fe-arena-seat-token";
+const DRAFT_REVISION_KEY = "fe-arena-draft-revision";
 const DEFAULT_NAME = "";
 const readName = () =>
   typeof window === "undefined" ? DEFAULT_NAME : (window.localStorage.getItem(NAME_KEY) ?? DEFAULT_NAME);
@@ -22,6 +23,15 @@ export type AppStore = {
 const tokenFor = (roomId: string) =>
   typeof window === "undefined" ? null : window.sessionStorage.getItem(`${TOKEN_KEY}:${roomId}`);
 export const storedTokenForRoom = tokenFor;
+
+export const nextDraftRevision = (roomId: string, savedRevision: number) => {
+  // A cleared server draft has no visible revision. Keep the last sent revision across refreshes.
+  const key = `${DRAFT_REVISION_KEY}:${roomId}`;
+  const previousRevision = Number(window.sessionStorage.getItem(key));
+  const revision = Math.max(savedRevision, Number.isSafeInteger(previousRevision) ? previousRevision : 0) + 1;
+  window.sessionStorage.setItem(key, String(revision));
+  return revision;
+};
 
 export const useGameStore = create<AppStore>((set) => ({
   playerName: readName(),
@@ -44,5 +54,8 @@ export const useGameStore = create<AppStore>((set) => ({
 }));
 
 export const clearStoredToken = (roomId: string) => {
-  if (typeof window !== "undefined") window.sessionStorage.removeItem(`${TOKEN_KEY}:${roomId}`);
+  if (typeof window !== "undefined") {
+    window.sessionStorage.removeItem(`${TOKEN_KEY}:${roomId}`);
+    window.sessionStorage.removeItem(`${DRAFT_REVISION_KEY}:${roomId}`);
+  }
 };

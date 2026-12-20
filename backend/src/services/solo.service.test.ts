@@ -1,155 +1,154 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { QUESTION_BANK } from "../data/questions.js";
+import test, { type TestContext } from "node:test";
+import { ServerEventSchemas, type Question } from "../../../shared/domain.js";
+import { inMemoryQuestionRepository, setQuestionRepository, type QuestionRepository } from "./question-bank.service.js";
 import {
   clearSolo,
   clearSoloForTests,
-  soloCodingComplete,
   soloNext,
   soloSessionCountForTests,
   soloSubmit,
   startSolo,
   type SoloState,
 } from "./solo.service.js";
-import { inMemoryQuestionRepository, setQuestionRepository, type QuestionRepository } from "./question-bank.service.js";
 
-const fixedQuestionRepository = (question: (typeof QUESTION_BANK)[number]): QuestionRepository => ({
-  list: () => [question],
-  select: (_seed, count) => Array.from({ length: count }, () => question),
-  get: (id) => (id === question.id ? question : undefined),
+const question = {
+  id: "q-solo-zero",
+  topicId: "stacks",
+  type: "numeric",
+  prompt: "How many elements remain after the final pop?",
+  explanation: "The pop removes the only element from the stack.",
+  assumptions: ["The stack initially has one element."],
+  provenance: { source: "Original", note: "Regression fixture" },
+  difficulty: "core",
+  answer: 0,
+  tolerance: 0,
+} satisfies Question;
+const secondQuestion = { ...question, id: "q-solo-second", topicId: "queues" } satisfies Question;
+const codingQuestion = {
+  ...question,
+  id: "q-solo-coding",
+  type: "coding",
+  problem: {
+    id: "c-solo-fixture",
+    title: "Test fixture",
+    description: "Test fixture description",
+    functionSignature: "int solve(void)",
+    starterCode: "return 0;",
+    prefix: "prefix",
+    testHarness: "harness",
+  },
+} satisfies Question;
+
+const setFixture = (t: TestContext) => {
+  const questions: Question[] = [question, secondQuestion, codingQuestion];
+  const list: QuestionRepository["list"] = (topics) =>
+    questions.filter((item) => !topics?.length || topics.includes(item.topicId));
+  setQuestionRepository({
+    list,
+    select: (_seed, count, topics, includeCoding) =>
+      list(topics).filter((item) => includeCoding || item.type !== "coding").slice(0, count),
+    get: (id) => questions.find((item) => item.id === id),
+  });
+  t.after(() => {
+    clearSoloForTests();
+    setQuestionRepository(inMemoryQuestionRepository);
+  });
+};
+
+const collect = () => {
+  const states: SoloState[] = [];
+  return {
+    emit: (state: SoloState) => states.push(ServerEventSchemas["solo:state"].parse(state)),
+    latest: () => states.at(-1)!,
+  };
+};
+
+test("a solo guest can start without a compiler", (t) => {
+  setFixture(t);
+  const { emit, latest } = collect();
+  assert.equal(startSolo("guest", { topicIds: ["stacks"], count: 1 }, emit).ok, true);
+  assert.equal(latest().question?.id, question.id);
 });
 
-test("solo submissions at the server deadline are rejected before grading", (t) => {
+test("solo practice never times out", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
-  clearSoloForTests();
-  const question = QUESTION_BANK.find((candidate) => candidate.published !== false && candidate.topicId === "stacks");
-  assert.ok(question);
-  setQuestionRepository(fixedQuestionRepository(question));
-  try {
-    let state: SoloState | undefined;
-    assert.equal(
-      startSolo("solo-deadline", ["stacks"], 1, 30, (next) => {
-        state = next;
-      }).ok,
-      true,
-    );
-    t.mock.timers.setTime(31_000);
-    assert.equal(
-      soloSubmit("solo-deadline", { questionId: question.id, answer: "late" }, (next) => {
-        state = next;
-      }).ok,
-      false,
-    );
-    assert.ok(state);
-    assert.ok(state.result);
-    assert.ok(state.topicSummary.stacks);
-    assert.equal(state.phase, "RESULT");
-    assert.equal(state.result.correct, false);
-    assert.equal(state.topicSummary.stacks.attempted, 1);
-  } finally {
-    setQuestionRepository(inMemoryQuestionRepository);
-    clearSoloForTests();
-  }
+  setFixture(t);
+  const { emit, latest } = collect();
+  assert.equal(startSolo("untimed", { topicIds: ["stacks"], count: 1 }, emit).ok, true);
+  t.mock.timers.tick(3_600_000);
+  assert.equal(latest().phase, "QUESTION");
+  assert.equal(latest().revealedQuestion, null);
 });
 
-test("solo sessions are removed after terminal completion", () => {
-  clearSoloForTests();
-  const question = QUESTION_BANK.find((candidate) => candidate.published !== false && candidate.topicId === "stacks");
-  assert.ok(question);
-  setQuestionRepository(fixedQuestionRepository(question));
-  try {
-    const states: SoloState[] = [];
-    assert.equal(startSolo("solo-terminal", ["stacks"], 1, 30, (state) => states.push(state)).ok, true);
-    assert.equal(
-      soloSubmit("solo-terminal", { questionId: question.id, answer: "wrong" }, (state) => states.push(state)).ok,
-      true,
-    );
-    assert.equal(
-      soloNext("solo-terminal", (state) => states.push(state)),
-      true,
-    );
-    assert.equal(states.at(-1)?.phase, "COMPLETE");
-    assert.equal(soloSessionCountForTests(), 0);
-    assert.equal(
-      soloNext("solo-terminal", () => undefined),
-      false,
-    );
-  } finally {
-    setQuestionRepository(inMemoryQuestionRepository);
-    clearSoloForTests();
-  }
+test("solo practice rejects malformed answers without revealing and accepts zero", (t) => {
+  setFixture(t);
+  const { emit, latest } = collect();
+  assert.equal(startSolo("validate", { topicIds: ["stacks"], count: 1 }, emit).ok, true);
+  assert.equal(latest().revealedQuestion, null);
+  assert.equal(soloSubmit("validate", { questionId: question.id, answer: false }, emit).ok, false);
+  assert.equal(soloSubmit("validate", { questionId: question.id, answer: " " }, emit).ok, false);
+  assert.equal(latest().phase, "QUESTION");
+  assert.equal(latest().revealedQuestion, null);
+  assert.equal(soloSubmit("validate", { questionId: question.id, answer: "0" }, emit).ok, true);
+  assert.deepEqual(latest().result, { correct: true, answer: "0" });
+  assert.equal(latest().revealedQuestion?.answer, 0);
+  assert.equal(latest().revealedQuestion?.explanation, question.explanation);
+  assert.equal(soloSubmit("validate", { questionId: question.id, answer: "1" }, emit).ok, false);
 });
 
-test("clearing a disconnected solo session makes reconnect non-resumable", () => {
-  clearSoloForTests();
-  const question = QUESTION_BANK.find((candidate) => candidate.published !== false && candidate.topicId === "stacks");
-  assert.ok(question);
-  setQuestionRepository(fixedQuestionRepository(question));
-  try {
-    assert.equal(startSolo("solo-disconnect", ["stacks"], 1, 30, () => undefined).ok, true);
-    assert.equal(soloSessionCountForTests(), 1);
-    clearSolo("solo-disconnect");
-    assert.equal(soloSessionCountForTests(), 0);
-    assert.equal(soloSubmit("solo-disconnect", { questionId: question.id, answer: "late" }, () => undefined).ok, false);
-  } finally {
-    setQuestionRepository(inMemoryQuestionRepository);
-    clearSoloForTests();
-  }
+test("a sparse solo topic starts a shorter run without filling it with coding or off-topic questions", (t) => {
+  setFixture(t);
+  const { emit, latest } = collect();
+  assert.equal(startSolo("sparse", { topicIds: ["stacks"], count: 5 }, emit).ok, true);
+  assert.equal(latest().question?.id, question.id);
+  assert.equal(latest().totalQuestions, 1);
+  assert.equal(soloSubmit("sparse", { questionId: question.id, answer: "1" }, emit).ok, true);
+  assert.equal(latest().result?.correct, false);
+  assert.equal(soloNext("sparse", emit), true);
+  assert.equal(latest().phase, "COMPLETE");
+  assert.equal(latest().runCorrect, 0);
+  assert.equal(latest().runTotal, 1);
+  assert.equal(soloSessionCountForTests(), 0);
+  assert.equal(soloNext("sparse", emit), false);
 });
 
-test("solo coding results stay retryable until a completed browser run arrives", () => {
-  clearSoloForTests();
-  const question = QUESTION_BANK.find((candidate) => candidate.published !== false && candidate.type === "coding");
-  assert.ok(question);
-  setQuestionRepository(fixedQuestionRepository(question));
-  try {
-    const states: SoloState[] = [];
-    assert.equal(startSolo("solo-coding", ["arrays-memory"], 1, 30, (state) => states.push(state)).ok, true);
-    assert.equal(
-      soloCodingComplete(
-        "solo-coding",
-        {
-          questionId: question.id,
-          passed: false,
-          tests: [],
-          outcome: "compile-error",
-        },
-        (state) => states.push(state),
-      ).ok,
-      false,
-    );
-    assert.equal(states.at(-1)?.phase, "QUESTION");
-    assert.equal(
-      soloCodingComplete(
-        "solo-coding",
-        {
-          questionId: question.id,
-          passed: false,
-          tests: [{ index: 1, name: "reviewed case", passed: false }],
-          outcome: "success",
-        },
-        (state) => states.push(state),
-      ).ok,
-      true,
-    );
-    assert.equal(states.at(-1)?.phase, "QUESTION");
-    assert.equal(
-      soloCodingComplete(
-        "solo-coding",
-        {
-          questionId: question.id,
-          passed: true,
-          tests: [{ index: 1, name: "reviewed case", passed: true }],
-          outcome: "success",
-        },
-        (state) => states.push(state),
-      ).ok,
-      true,
-    );
-    assert.equal(states.at(-1)?.phase, "RESULT");
-    assert.equal(states.at(-1)?.result?.correct, true);
-  } finally {
-    setQuestionRepository(inMemoryQuestionRepository);
-    clearSoloForTests();
-  }
+test("clearing a disconnected solo session makes reconnect non-resumable", (t) => {
+  setFixture(t);
+  const { emit } = collect();
+  assert.equal(startSolo("disconnect", { topicIds: ["stacks"], count: 1 }, emit).ok, true);
+  assert.equal(soloSessionCountForTests(), 1);
+  clearSolo("disconnect");
+  assert.equal(soloSessionCountForTests(), 0);
+  assert.equal(soloSubmit("disconnect", { questionId: question.id, answer: "0" }, emit).ok, false);
+});
+
+test("retry starts the exact available questions once each and reports unavailable IDs", (t) => {
+  setFixture(t);
+  const { emit, latest } = collect();
+  const missing = "q-solo-retired";
+  const retryIds = [secondQuestion.id, secondQuestion.id, missing, codingQuestion.id, question.id];
+  assert.equal(startSolo("retry", { retryIds }, emit).ok, true);
+  assert.equal(latest().question?.id, secondQuestion.id);
+  assert.deepEqual(latest().unavailableRetryIds, [missing, codingQuestion.id]);
+  assert.equal(latest().totalQuestions, 2);
+  assert.equal(soloSubmit("retry", { questionId: secondQuestion.id, answer: 0 }, emit).ok, true);
+  assert.equal(soloNext("retry", emit), true);
+  assert.equal(latest().question?.id, question.id);
+  assert.equal(latest().revealedQuestion, null);
+  assert.equal(soloSubmit("retry", { questionId: question.id, answer: 0 }, emit).ok, true);
+  assert.equal(soloNext("retry", emit), true);
+  assert.equal(latest().phase, "COMPLETE");
+  assert.equal(latest().runCorrect, 2);
+});
+
+test("retrying only unavailable IDs returns a terminal state and keeps no session", (t) => {
+  setFixture(t);
+  const { emit, latest } = collect();
+  const retryIds = ["q-solo-retired"];
+  assert.equal(startSolo("missing", { retryIds }, emit).ok, true);
+  assert.equal(latest().phase, "COMPLETE");
+  assert.equal(latest().totalQuestions, 0);
+  assert.deepEqual(latest().unavailableRetryIds, retryIds);
+  assert.equal(soloSessionCountForTests(), 0);
 });

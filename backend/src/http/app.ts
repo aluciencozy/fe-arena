@@ -1,7 +1,7 @@
 import cors from "cors";
 import express, { type Express, type ErrorRequestHandler } from "express";
 import { TOPICS } from "../../../shared/domain.js";
-import { isQuestionBankReady, questionBankStats } from "../services/question-bank.service.js";
+import { isQuestionBankReady, questionBankStats, questionRepository } from "../services/question-bank.service.js";
 import { getAccountHistory } from "../services/account-history.service.js";
 import { createAuthVerifier, verifyBearerHeader, type AuthVerifier } from "../services/auth.service.js";
 import type { AccountHistoryRepository } from "../persistence/match.repository.js";
@@ -74,7 +74,7 @@ export const createApp = (options: AppOptions = {}): Express => {
     const persistenceStatus = persistence.ready ? (persistence.configured ? "configured" : "fallback") : "unavailable";
     const questionBankStatus = questionBank.ready ? "ready" : "unavailable";
     const outboxReady = persistence.configured ? outboxStatus === "ready" : outboxStatus === "not-configured";
-    const ready = questionBank.ready && persistence.ready && outboxReady && (persistence.configured || !production);
+    const ready = questionBank.ready && persistence.ready && outboxReady;
     return response.status(ready ? 200 : 503).json({
       status: ready ? "ready" : "not_ready",
       liveness: { status: "ok" },
@@ -95,7 +95,9 @@ export const createApp = (options: AppOptions = {}): Express => {
   app.get("/", (_request, response) =>
     response.json({ name: "FE Arena", disclaimer: "Unofficial study tool; not affiliated with UCF." }),
   );
-  app.get("/api/topics", (_request, response) => response.json({ topics: TOPICS }));
+  app.get("/api/topics", (_request, response) =>
+    response.json({ topics: TOPICS.filter(({ id }) => questionRepository.list([id]).length > 0) }),
+  );
   app.get("/api/question-bank", (_request, response) =>
     response.json({
       ...questionBankStats(),

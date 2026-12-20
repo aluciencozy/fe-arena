@@ -188,13 +188,13 @@ test("publication policy retains retired content but excludes it from play", () 
     false,
   );
   assert.ok(inMemoryQuestionRepository.list().every((question) => question.published !== false));
-  const stacks = inMemoryQuestionRepository.list(["stacks"]);
-  assert.ok(stacks.length > 0);
-  assert.ok(stacks.every((question) => question.published !== false && question.topicId === "stacks"));
+  const math = inMemoryQuestionRepository.list(["analysis-mathematics"]);
+  assert.ok(math.length > 0);
+  assert.ok(math.every((question) => question.published !== false && question.topicId === "analysis-mathematics"));
   assert.equal(selectSeededQuestions([retired], "retired-only", 1, [retired.topicId]).length, 0);
 });
 
-test("question-bank readiness requires type coverage and five published noncoding questions", () => {
+test("question-bank readiness requires the complete reviewed beta pool", () => {
   const publishedNoncoding = QUESTION_BANK.filter(
     (question) => question.published !== false && question.type !== "coding",
   );
@@ -206,7 +206,8 @@ test("question-bank readiness requires type coverage and five published noncodin
   const partial = [...publishedNoncoding.slice(0, 4), QUESTION_BANK.find((question) => question.type === "coding")!];
   assert.equal(isQuestionBankReady(repositoryFor(partial)), false);
   assert.equal(isQuestionBankReady(repositoryFor(publishedNoncoding.slice(0, 5))), false);
-  assert.equal(isQuestionBankReady(repositoryFor(QUESTION_BANK.filter((question) => question.published !== false))), true);
+  assert.equal(isQuestionBankReady(repositoryFor(QUESTION_BANK)), false);
+  assert.equal(isQuestionBankReady(inMemoryQuestionRepository), true);
 });
 
 test("reviewed C traces match independent output oracles", () => {
@@ -260,14 +261,15 @@ test("browser coding fixtures are schema-valid and bounded", () => {
   }
 });
 
-test("score correctness dominates speed and bonus has hard boundaries", () => {
+test("scoring awards one point for accuracy and equal correct counts draw", () => {
   assert.deepEqual(calculateScore(false, 1, 300_000), { correctness: 0, speedBonus: 0, total: 0 });
-  assert.equal(calculateScore(true, 0, 300_000).total, 1300);
-  assert.equal(calculateScore(true, 300_000, 300_000).total, 1000);
-  assert.equal(calculateScore(true, 900_000, 300_000).total, 1000);
+  for (const elapsedMs of [0, 300_000, 900_000]) {
+    assert.deepEqual(calculateScore(true, elapsedMs, 300_000), { correctness: 1, speedBonus: 0, total: 1 });
+  }
   const fourFast = { playerId: "a", playerName: "A", total: 5200, correct: 4, responseMs: 0 };
   const fiveSlow = { playerId: "b", playerName: "B", total: 5000, correct: 5, responseMs: 1_500_000 };
-  assert.equal(compareScores(fourFast, fiveSlow).playerId, "b");
+  assert.equal(compareScores(fourFast, fiveSlow), fiveSlow);
+  assert.equal(compareScores(fourFast, { ...fiveSlow, correct: 4 }), null);
 });
 
 test("socket contracts validate payloadless requests and public outputs", () => {
@@ -297,17 +299,20 @@ test("seeded selection is deterministic, topic-filtered, and has no repeated que
 });
 
 test("Supabase rows load private content through the repository without changing public views", async () => {
-  const source = QUESTION_BANK.find((question) => question.type === "multiple-choice")!;
-  const row = { ...questionToRow(source), schema_version: 2, published: true };
+  const source = inMemoryQuestionRepository.list()[0]!;
+  const rows = inMemoryQuestionRepository.list().map((q) => ({ ...questionToRow(q), schema_version: 5 }));
   const query = {
     select: () => query,
     eq: () => query,
-    order: async () => ({ data: [row], error: null }),
+    in: () => query,
+    abortSignal: () => query,
+    order: async () => ({ data: rows, error: null }),
   };
   const repository = await loadQuestionRepository(
     { SUPABASE_URL: "https://example.supabase.co", SUPABASE_SECRET_KEY: "service-key" },
     { from: () => query } as never,
   );
+  assert.notEqual(repository, inMemoryQuestionRepository);
   const loaded = repository.get(source.id)!;
   assert.equal(loaded.explanation, source.explanation);
   assert.equal("answer" in toPublicQuestion(loaded), false);
@@ -355,16 +360,8 @@ test("Supabase rows preserve legacy C content and load graph content", async () 
 
   const graph = QUESTION_BANK.find((question) => question.type === "graph")!;
   const row = { ...questionToRow(graph), schema_version: 3, published: true };
-  const query = {
-    select: () => query,
-    eq: () => query,
-    order: async () => ({ data: [row], error: null }),
-  };
-  const repository = await loadQuestionRepository(
-    { SUPABASE_URL: "https://example.supabase.co", SUPABASE_SECRET_KEY: "service-key" },
-    { from: () => query } as never,
-  );
-  assert.deepEqual(repository.get(graph.id), graph);
+  assert.deepEqual(questionFromRow(row), graph);
+  assert.equal(inMemoryQuestionRepository.get(graph.id), undefined);
 });
 
 test("graph grading supports traversal, adjacency, reachability, and shortest paths", () => {

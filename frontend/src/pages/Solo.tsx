@@ -1,146 +1,106 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeft, ArrowRight, BookOpen, Check, CircleAlert, Play, RotateCcw } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, RotateCcw } from "lucide-react";
 import { AppSettings } from "@/components/AppSettings";
-import { CRunnerProgress } from "@/components/CRunnerProgress";
-import { CRunnerStatusLine } from "@/components/CRunnerStatusLine";
-import { Select } from "@/components/ui/select";
+import { QuestionPrompt } from "@/components/QuestionPrompt";
 import { connectSocket, scheduleSocketDisconnect, socket, socketUrl } from "@/lib/socket";
 import { socketConnectionErrorMessage, socketDisconnectedMessage } from "@/lib/socket-errors";
-import { CODING_CAPABILITY_MESSAGE, isCodingCapabilityAvailable } from "@/lib/coding-capability";
-import { isDevelopmentBuild } from "@/lib/environment";
+import { readSoloRetryIds, saveSoloRetryIds, updateSoloRetryIds } from "@/lib/solo-retry";
 import {
-  getCPrewarmStatus,
-  prewarmCWorker,
-  runCInWorker,
-  type CExecutionOutcome,
-  type CRunnerStatus,
-  type CTestResult,
-} from "@/lib/c-runner";
-import { DeadlineTimer } from "@/components/DeadlineTimer";
-import { graphEdgePoints, graphTextAlternative } from "@/lib/graph";
-import { QuestionPrompt } from "@/components/QuestionPrompt";
-import { DEFAULT_TIMER_SECONDS, formatQuestionTimer, QUESTION_TIMER_OPTIONS } from "@/lib/question-timer";
-import {
-  TOPICS,
+  DEFAULT_ROUND_COUNT,
+  topicLabel,
   type PublicAnswer,
   type PublicQuestion,
+  type RevealedQuestion,
+  type SoloStartSchema,
+  type SoloStateSchema,
   type TopicId,
-  type TopicPerformance,
 } from "../../../shared/domain";
 
-type SoloState = {
-  phase: "QUESTION" | "RESULT" | "COMPLETE";
-  question: PublicQuestion | null;
-  revealedQuestion: {
-    type: PublicQuestion["type"];
-    answer: PublicAnswer;
-    explanation: string;
-    assumptions: string[];
-    provenance: { source: string; note: string };
-  } | null;
-  questionEndsAt: number | null;
-  result: { correct: boolean; score: { total: number } } | null;
-  topicSummary: Record<string, TopicPerformance>;
-  runScore: number;
-  runCorrect: number;
-  runTotal: number;
-};
-type SoloStartRequest = { topicIds: TopicId[]; count: number; timerSeconds: number; supportsCoding: boolean };
-const DEFAULT_TOPICS: TopicId[] = [
-  "arrays-memory",
-  "linked-lists",
-  "stacks",
-  "queues",
-  "binary-trees",
-  "sorting",
-  "recursion",
-  "analysis-mathematics",
-];
+type Topic = { id: TopicId; label: string };
+type SoloStartRequest = ReturnType<typeof SoloStartSchema.parse>;
+type SoloState = ReturnType<typeof SoloStateSchema.parse>;
+type SoloResult = NonNullable<SoloState["result"]>;
+
 export default function Solo() {
-  const [topics, setTopics] = useState<TopicId[]>(DEFAULT_TOPICS);
-  const [timer, setTimer] = useState(DEFAULT_TIMER_SECONDS);
+  const [topics, setTopics] = useState<Topic[] | null>(null);
+  const [topicId, setTopicId] = useState<TopicId | "">("");
+  const [topicLoadAttempt, setTopicLoadAttempt] = useState(0);
+  const [topicError, setTopicError] = useState(false);
   const [state, setState] = useState<SoloState | null>(null);
-  const [answer, setAnswer] = useState<string | number | boolean | string[]>("");
-  const [ordered, setOrdered] = useState<string[]>([]);
+  const [retryIds, setRetryIds] = useState(readSoloRetryIds);
+  const savedIds = useRef(retryIds);
+  const activeRun = useRef(false);
+  const stage = useRef<HTMLElement>(null);
+  const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [connection, setConnection] = useState<"connecting" | "connected" | "disconnected">(
     socket.connected ? "connected" : "connecting",
   );
-  const connectionRef = useRef(socket.connected);
-  const stateRef = useRef<SoloState | null>(null);
-  const pendingStart = useRef<SoloStartRequest | null>(null);
-  const capabilityReady = isCodingCapabilityAvailable();
-  const [workerStatus, setWorkerStatus] = useState<CRunnerStatus>(() => getCPrewarmStatus());
-  const [prewarmError, setPrewarmError] = useState("");
-  const startPrewarm = useCallback(() => {
-    if (!capabilityReady) return;
-    setPrewarmError("");
-    void prewarmCWorker({ onProgress: setWorkerStatus }).catch((failure) => {
-      setPrewarmError(failure instanceof Error ? failure.message : "The browser C runner could not initialize.");
-    });
-  }, [capabilityReady]);
+
   useEffect(() => {
-    if (!capabilityReady) return;
-    const timer = window.setTimeout(startPrewarm, 0);
-    return () => window.clearTimeout(timer);
-  }, [capabilityReady, startPrewarm]);
+    const controller = new AbortController();
+    const loadTopics = async () => {
+      try {
+        const response = await fetch(new URL("/api/topics", socketUrl), { signal: controller.signal });
+        if (!response.ok) throw new Error("Could not load practice topics.");
+        const { topics }: { topics: Topic[] } = await response.json();
+        setTopics(topics);
+      } catch {
+        if (!controller.signal.aborted) setTopicError(true);
+      }
+    };
+    void loadTopics();
+    return () => controller.abort();
+  }, [topicLoadAttempt]);
+
   useEffect(() => {
-    let active = true;
     const onState = (next: SoloState) => {
-      stateRef.current = next;
+      activeRun.current = next.phase !== "COMPLETE";
+      const result = next.revealedQuestion && next.result
+        ? { id: next.revealedQuestion.id, correct: next.result.correct }
+        : undefined;
+      if (result || next.unavailableRetryIds.length) {
+        const ids = updateSoloRetryIds(savedIds.current, next.unavailableRetryIds, result);
+        savedIds.current = ids;
+        saveSoloRetryIds(ids);
+        setRetryIds(ids);
+      }
       setState(next);
-      setAnswer("");
-      setOrdered([]);
+      setPending(false);
+      setError("");
     };
     const onConnect = () => {
-      const restored = !connectionRef.current;
-      connectionRef.current = true;
-      const queuedStart = pendingStart.current;
-      pendingStart.current = null;
       setConnection("connected");
-      if (restored && stateRef.current) {
-        stateRef.current = null;
+      if (activeRun.current) {
+        activeRun.current = false;
         setState(null);
-        setAnswer("");
-        setOrdered([]);
-        setError("Connection restored. Start a new run to continue practicing.");
-      } else if (restored && !queuedStart) {
+        setError("Connection restored. Start a new run to continue.");
+      } else {
         setError("");
-      }
-      if (queuedStart) {
-        setError("");
-        socket.emit("solo:start", queuedStart);
       }
     };
     const onDisconnect = () => {
-      connectionRef.current = false;
       setConnection("disconnected");
+      setPending(false);
       setError(socketDisconnectedMessage(socketUrl));
     };
     const onConnectError = (reason: unknown) => {
-      connectionRef.current = false;
       setConnection("disconnected");
+      setPending(false);
       setError(socketConnectionErrorMessage(reason, socketUrl));
     };
-    const onError = (payload: { message?: string } | string) =>
+    const onError = (payload: { message?: string } | string) => {
+      setPending(false);
       setError(typeof payload === "string" ? payload : (payload.message ?? "Something went wrong."));
+    };
     socket.on("solo:state", onState);
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("connect_error", onConnectError);
     socket.on("server:error", onError);
-    if (socket.connected) {
-      connectionRef.current = true;
-      queueMicrotask(() => {
-        if (active && socket.connected) setConnection("connected");
-      });
-    } else {
-      connectSocket();
-    }
+    connectSocket();
     return () => {
-      active = false;
       socket.off("solo:state", onState);
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
@@ -149,573 +109,267 @@ export default function Solo() {
       scheduleSocketDisconnect();
     };
   }, []);
-  const requireConnection = () => {
-    if (socket.connected) return true;
-    setConnection("connecting");
-    setError(socketConnectionErrorMessage(undefined, socketUrl));
-    connectSocket();
-    return false;
-  };
-  const startRun = (request: SoloStartRequest) => {
-    pendingStart.current = request;
-    if (!socket.connected) {
-      setConnection("connecting");
-      setError("");
-      connectSocket();
-      return;
-    }
-    pendingStart.current = null;
+
+  useEffect(() => {
+    if (state) stage.current?.focus();
+  }, [state]);
+
+  const send = (emit: () => void) => {
+    if (!socket.connected || pending) return;
     setError("");
-    socket.emit("solo:start", request);
+    setPending(true);
+    emit();
   };
-  const requireCodingRunner = () => {
-    if (!capabilityReady) {
-      setError(CODING_CAPABILITY_MESSAGE);
-      return false;
-    }
-    if (workerStatus.state !== "ready") {
-      setError("The browser C runner is still warming up. Try again when readiness reaches ready.");
-      startPrewarm();
-      return false;
-    }
-    return true;
-  };
-  const start = () => {
-    if (topics.length && requireCodingRunner())
-      startRun({ topicIds: topics, count: 5, timerSeconds: timer, supportsCoding: true });
-  };
-  const startTopic = (topicId: TopicId) => {
-    setTopics([topicId]);
-    if (requireCodingRunner())
-      startRun({ topicIds: [topicId], count: 5, timerSeconds: timer, supportsCoding: true });
-  };
-  const submit = () => {
-    if (!state?.question || !requireConnection()) return;
-    const sequence =
-      state.question.type === "ordered-sequence" ||
-      (state.question.type === "graph" &&
-        ["bfs-order", "dfs-order", "adjacency"].includes(state.question.operation ?? ""));
-    const value = sequence ? ordered : answer;
-    socket.emit("solo:submit", { questionId: state.question.id, answer: value });
-  };
-  const next = () => {
-    if (requireConnection()) socket.emit("solo:next");
-  };
-  if (!state)
-    return (
-      <Shell>
-        <main className="mx-auto max-w-5xl px-5 py-14 sm:px-8">
-          <Link to="/" className="inline-flex items-center gap-2 text-sm text-muted hover:text-gold">
-            <ArrowLeft size={15} /> home
-          </Link>
-          <section className="mt-14 max-w-2xl">
-            <p className="eyebrow text-gold">same server grading engine</p>
-            <h1 className="display mt-3 text-6xl">solo practice.</h1>
-            <p className="mt-5 text-lg leading-8 text-muted">
-              A current-run drill with original prompts, one locked answer per question, and the same 1,000 + 300
-              scoring model used in a match.
-            </p>
-            <div className="mt-10 grid gap-2 sm:grid-cols-2">
-              {TOPICS.map((topic) => (
-                <button
-                  key={topic.id}
-                  className={`topic-chip ${topics.includes(topic.id) ? "topic-chip-active" : ""}`}
-                  onClick={() =>
-                    setTopics((current) =>
-                      current.includes(topic.id) ? current.filter((item) => item !== topic.id) : [...current, topic.id],
-                    )
-                  }
-                >
-                  {topic.label}
-                  {topics.includes(topic.id) && <Check size={14} />}
-                </button>
-              ))}
-            </div>
-            <div className="mt-7 flex items-center justify-between gap-4 border-y border-line py-4">
-              <div>
-                <p id="solo-timer-label" className="field-label">
-                  question timer
-                </p>
-                <p className="mt-1 text-sm text-muted">{formatQuestionTimer(timer)} · five questions</p>
-              </div>
-              <Select
-                value={String(timer)}
-                options={QUESTION_TIMER_OPTIONS}
-                onChange={(value) => setTimer(Number(value))}
-                containerClassName="w-auto"
-                buttonClassName="w-auto"
-                ariaLabelledBy="solo-timer-label"
-              />
-            </div>
-            {!capabilityReady && (
-              <div className="notice-error mt-7" role="alert">
-                <CircleAlert size={16} className="shrink-0" />
-                <span>{CODING_CAPABILITY_MESSAGE}</span>
-              </div>
-            )}
-            {isDevelopmentBuild ? (
-              <CRunnerProgress
-                status={workerStatus}
-                error={capabilityReady ? prewarmError : ""}
-                onRetry={startPrewarm}
-                retryDisabled={!capabilityReady}
-              />
-            ) : (
-              <CRunnerStatusLine
-                status={workerStatus}
-                error={capabilityReady ? prewarmError : ""}
-                onRetry={startPrewarm}
-                retryDisabled={!capabilityReady}
-              />
-            )}
-            <button
-              className="button button-primary mt-7"
-              onClick={start}
-              disabled={!topics.length || !capabilityReady || workerStatus.state !== "ready"}
-            >
-              <BookOpen size={16} /> start five-question run <ArrowRight size={16} />
-            </button>
-            {error && (
-              <p className="mt-4 text-sm text-red-300" role="alert">
-                {error}
-              </p>
-            )}
-            {connection === "connecting" && <p className="mt-3 text-sm text-muted">Connecting to the study server…</p>}
-          </section>
-        </main>
-      </Shell>
-    );
-  if (state.phase === "COMPLETE")
-    return (
-      <Shell>
-        <main className="mx-auto max-w-4xl px-5 py-16 sm:px-8">
-          <section className="text-center">
-            <p className="eyebrow text-gold">run complete</p>
-            <h1 className="display mt-3 text-6xl">good work.</h1>
-            <p className="mt-5 text-muted">
-              {state.runCorrect}/{state.runTotal} correct ·{" "}
-              <span className="font-mono text-gold">{state.runScore.toLocaleString()}</span> points
-            </p>
-          </section>
-          <section className="mt-10">
-            <p className="eyebrow">current-run topic performance</p>
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
-              {TOPICS.filter((topic) => (state.topicSummary[topic.id]?.attempted ?? 0) > 0).map((topic) => {
-                const item = state.topicSummary[topic.id]!;
-                return (
-                  <div key={topic.id} className="panel flex items-center justify-between p-4">
-                    <span className="text-sm">{topic.label}</span>
-                    <span className="text-right font-mono text-xs text-muted">
-                      {item.attempted} attempted · {item.correct} correct · {item.incorrect} incorrect
-                      <br />
-                      <span className="text-gold">
-                        {Math.round(item.accuracy * 100)}% · {item.score.toLocaleString()} pts ·{" "}
-                        {(item.responseMs / 1000).toFixed(1)}s
-                      </span>
-                    </span>
-                    <button className="button button-ghost px-3 py-2 text-xs" onClick={() => startTopic(topic.id)}>
-                      practice
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-            {error && (
-              <p className="mt-4 text-sm text-red-300" role="alert">
-                {error}
-              </p>
-            )}
-            <p className="mt-4 text-sm text-muted">
-              Practice a missed or weak topic directly. Raw answers stay in memory only for this run.
-            </p>
-          </section>
-          <div className="mt-8 flex justify-center gap-3">
-            <button className="button button-primary" onClick={() => setState(null)}>
-              <RotateCcw size={16} /> new run
-            </button>
-            <Link className="button button-ghost" to="/">
-              <ArrowLeft size={16} /> home
-            </Link>
-          </div>
-        </main>
-      </Shell>
-    );
-  const question = state.question;
+  const startRun = (request: SoloStartRequest) => send(() => socket.emit("solo:start", request));
+  const startTopics = (topicIds: TopicId[]) => startRun({ topicIds, count: DEFAULT_ROUND_COUNT });
+  const busy = pending || connection !== "connected";
+  const question = state?.question;
+  const revealed = state?.revealedQuestion;
+  const stageTopic = (question ?? revealed)?.topicId;
+  const selectedIds = topicId ? [topicId] : topics?.map(({ id }) => id) ?? [];
+
   return (
-    <Shell>
-      <main className="mx-auto max-w-4xl px-5 py-8 sm:px-8">
-        <div className="flex items-center justify-between">
-          <Link to="/" className="inline-flex items-center gap-2 text-sm text-muted hover:text-gold">
-            <ArrowLeft size={15} /> exit
-          </Link>
-          <div className="font-mono text-sm text-muted">
-            {state.runTotal + (state.phase === "QUESTION" ? 1 : 0)} / 5 · {state.runScore.toLocaleString()} pts
-          </div>
-        </div>
-        {state.phase === "RESULT" && state.revealedQuestion ? (
-          <section className="mx-auto mt-20 max-w-2xl text-center">
-            <p className="eyebrow text-gold">answer reveal</p>
-            <h1 className="display mt-3 text-5xl">{state.result?.correct ? "correct" : "not quite"}</h1>
-            {error && (
-              <p className="mt-4 text-sm text-red-300" role="alert">
-                {error}
-              </p>
+    <div className="min-h-screen bg-ink text-cream">
+      <header className="mx-auto flex max-w-7xl items-center justify-between border-b border-line px-5 py-4 sm:px-8">
+        <Link to="/" className="inline-flex items-center gap-2 font-mono text-sm hover:text-gold">
+          <ArrowLeft size={15} aria-hidden="true" /> Home
+        </Link>
+        <AppSettings />
+      </header>
+      <main className="mx-auto max-w-3xl px-5 py-8 sm:px-8 sm:py-12">
+        {connection === "connecting" && (
+          <p className="mb-4 text-sm text-muted" role="status">
+            Connecting to the study server. It may take a minute to wake up.
+          </p>
+        )}
+        {error && <p className="notice-error mb-4 text-sm" role="alert">{error}</p>}
+        {connection === "disconnected" && (
+          <button className="button button-ghost mb-4" onClick={() => {
+            setConnection("connecting");
+            setError("");
+            connectSocket();
+          }}>
+            Reconnect
+          </button>
+        )}
+
+        {!state && (
+          <section aria-labelledby="solo-title">
+            <h1 id="solo-title" className="text-2xl font-semibold">Solo practice</h1>
+            <div className="panel mt-6 p-4 sm:p-6">
+              <label className="field-label block" htmlFor="solo-topic">Topic</label>
+              <select
+                id="solo-topic"
+                className="field mt-2 font-mono text-sm"
+                value={topicId}
+                onChange={(event) => setTopicId(topics?.find(({ id }) => id === event.target.value)?.id ?? "")}
+                disabled={!topics?.length}
+              >
+                <option value="">All topics</option>
+                {topics?.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+              </select>
+              {topicError ? (
+                <div className="mt-3 flex flex-wrap items-center gap-3">
+                  <p className="text-sm text-muted" role="alert">Practice topics could not load.</p>
+                  <button className="button button-ghost" onClick={() => {
+                    setTopicError(false);
+                    setTopicLoadAttempt((previous) => previous + 1);
+                  }}>Reload topics</button>
+                </div>
+              ) : topics === null ? (
+                <p className="mt-3 text-sm text-muted" role="status">Loading topics…</p>
+              ) : topics.length === 0 ? (
+                <p className="mt-3 text-sm text-muted">No practice topics are available.</p>
+              ) : null}
+              <button
+                className="button button-primary mt-4"
+                disabled={busy || !selectedIds.length}
+                onClick={() => startTopics(selectedIds)}
+              >
+                Start practice <ArrowRight size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </section>
+        )}
+
+        {state?.phase === "COMPLETE" && (
+          <section ref={stage} tabIndex={-1} className="outline-none" aria-labelledby="solo-complete">
+            <h1 id="solo-complete" className="text-2xl font-semibold">
+              {state.totalQuestions ? "Practice complete" : "No questions to retry"}
+            </h1>
+            {state.totalQuestions ? (
+              <p className="mt-3 font-mono text-gold">{state.runCorrect} / {state.runTotal} correct</p>
+            ) : (
+              <p className="mt-3 text-sm text-muted">The saved questions are no longer available.</p>
             )}
-            {connection === "connecting" && <p className="mt-3 text-sm text-muted">Connecting to the study server…</p>}
-            <p className="mt-8 rounded border border-gold/30 bg-gold/10 p-5 font-mono text-gold">
-              {formatAnswer(state.revealedQuestion.answer)}
-            </p>
-            <p className="mt-6 leading-7 text-muted">{state.revealedQuestion.explanation}</p>
-            {state.revealedQuestion.type === "graph" && (
-              <p className="mt-4 text-sm text-muted">
-                Graph reasoning: apply the displayed graph operation, edge direction, and node order.
-              </p>
+            {state.runTotal > 0 && (
+              <ul className="mt-6 grid gap-2">
+                {Object.entries(state.topicSummary).map(([id, result]) => {
+                  const topic = topics?.find((item) => item.id === id);
+                  if (!topic) return null;
+                  return (
+                    <li key={id} className="panel flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-sm">{topic.label} · {result.correct}/{result.attempted} correct</span>
+                      <button className="button button-ghost" disabled={busy} onClick={() => startTopics([topic.id])}>
+                        Practice topic
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
-            {state.revealedQuestion.type === "code-output" && (
-              <p className="mt-4 text-sm text-muted">
-                C reasoning: trace the curated fragment using the language rules; no code was executed.
-              </p>
-            )}
-            <p className="mt-4 text-xs text-muted">Assumptions: {state.revealedQuestion.assumptions.join(" · ")}</p>
-            <p className="mt-3 text-xs text-muted">
-              Provenance: {state.revealedQuestion.provenance.source} — {state.revealedQuestion.provenance.note}
-            </p>
-            <button className="button button-primary mt-9" onClick={next}>
-              <ArrowRight size={16} /> next prompt
+            <button className="button button-primary mt-5" onClick={() => setState(null)} disabled={pending}>
+              Choose a topic <ArrowRight size={16} aria-hidden="true" />
             </button>
           </section>
-        ) : (
-          question && (
-            <section className="mx-auto mt-12 max-w-3xl">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="eyebrow text-gold">solo prompt</p>
-                  <p className="mt-1 text-sm text-muted">
-                    {topicName(question.topicId)} · {question.difficulty}
-                  </p>
-                </div>
-                <DeadlineTimer deadline={state.questionEndsAt} />
-              </div>
-              {error && (
-                <p className="mt-4 text-sm text-red-300" role="alert">
-                  {error}
-                </p>
-              )}
-              {connection === "connecting" && (
-                <p className="mt-3 text-sm text-muted">Connecting to the study server…</p>
-              )}
-              {question.type === "coding" ? (
-                <SoloCodingQuestionStage
-                  key={question.id}
-                  question={question}
-                  capabilityReady={capabilityReady}
-                  connection={connection}
-                  onComplete={(result) => socket.emit("solo:coding-complete", result)}
-                />
-              ) : (
-                <article className="panel mt-8 p-6 sm:p-9">
-                  <QuestionPrompt className="text-2xl font-semibold leading-snug sm:text-4xl" prompt={question.prompt} />
-                  <QuestionArtifact question={question} />
-                  <SoloControl
-                    question={question}
-                    answer={answer}
-                    setAnswer={setAnswer}
-                    ordered={ordered}
-                    setOrdered={setOrdered}
-                  />
-                  <button
-                    className="button button-primary mt-8 w-full"
-                    onClick={submit}
-                    disabled={connection !== "connected" || !hasAnswer(question, answer, ordered)}
-                  >
-                    <Check size={16} /> submit once
-                  </button>
-                </article>
-              )}
-            </section>
-          )
+        )}
+
+        {state && stageTopic && (
+          <section ref={stage} tabIndex={-1} className="outline-none" aria-label="Practice question">
+            <p className="eyebrow mb-3">
+              {topicLabel(stageTopic)} · {state.runTotal + (question ? 1 : 0)} / {state.totalQuestions}
+            </p>
+            {question && (
+              <QuestionForm
+                key={question.id}
+                question={question}
+                busy={busy}
+                submit={(answer) => send(() => socket.emit("solo:submit", { questionId: question.id, answer }))}
+              />
+            )}
+            {revealed && state.result && (
+              <Reveal
+                question={revealed}
+                result={state.result}
+                busy={busy}
+                final={state.runTotal === state.totalQuestions}
+                next={() => send(() => socket.emit("solo:next"))}
+              />
+            )}
+          </section>
+        )}
+
+        {(!state || state.phase === "COMPLETE") && (
+          <section className="mt-6 border-t border-line pt-5" aria-labelledby="solo-retry">
+            <h2 id="solo-retry" className="eyebrow">Retry list</h2>
+            <p className="mt-2 text-sm text-muted">
+              {retryIds.length ? `${retryIds.length} missed on this device.` : "Missed questions are saved on this device."}
+            </p>
+            {retryIds.length > 0 && (
+              <button className="button button-ghost mt-3" disabled={busy} onClick={() => startRun({ retryIds })}>
+                <RotateCcw size={15} aria-hidden="true" /> Retry missed ({retryIds.length})
+              </button>
+            )}
+          </section>
         )}
       </main>
-    </Shell>
+    </div>
   );
 }
-const SoloCodingQuestionStage = ({
-  question,
-  capabilityReady,
-  connection,
-  onComplete,
-}: {
+
+const QuestionBody = ({ question, inReveal = false }: { question: PublicQuestion; inReveal?: boolean }) => (
+  <>
+    <QuestionPrompt
+      as={inReveal ? "span" : "h1"}
+      className={inReveal ? "block text-sm" : "text-base leading-relaxed sm:text-[17px]"}
+      prompt={question.prompt}
+    />
+    {question.code && <pre className="code-editor mt-4" aria-label="C code" tabIndex={0}><code>{question.code}</code></pre>}
+  </>
+);
+
+const QuestionForm = ({ question, busy, submit }: {
   question: PublicQuestion;
-  capabilityReady: boolean;
-  connection: "connecting" | "connected" | "disconnected";
-  onComplete: (result: { questionId: string; passed: boolean; tests: CTestResult[]; outcome: "success" }) => void;
+  busy: boolean;
+  submit: (answer: string) => void;
 }) => {
-  const problem = question.problem;
-  const [code, setCode] = useState(problem?.starterCode ?? "");
-  const [outcome, setOutcome] = useState<CExecutionOutcome | null>(null);
-  const [runnerStatus, setRunnerStatus] = useState<CRunnerStatus>(() => getCPrewarmStatus());
-  const [runnerError, setRunnerError] = useState("");
-  const [runPending, setRunPending] = useState(false);
-  const [locked, setLocked] = useState(false);
-  if (!problem) return null;
-  const run = async () => {
-    if (!capabilityReady || connection !== "connected" || runPending || locked) return;
-    setRunPending(true);
-    setOutcome(null);
-    setRunnerError("");
-    try {
-      const result = await runCInWorker(problem, code, { onProgress: setRunnerStatus });
-      setOutcome(result);
-      if (result.kind === "success" && result.passed) {
-        setLocked(true);
-        onComplete({ questionId: question.id, passed: result.passed, tests: result.tests, outcome: "success" });
-      }
-    } catch (error) {
-      const failure = error instanceof Error ? error.message : "The browser C runner failed.";
-      setRunnerError(failure);
-      setOutcome({ kind: "runtime-error", stdout: "", stderr: failure, tests: [] });
-    } finally {
-      setRunPending(false);
-    }
-  };
+  const [answer, setAnswer] = useState("");
+  const answerLabel = question.unit ? `Answer (${question.unit})` : "Your answer";
+
   return (
-    <article className="panel mt-8 overflow-hidden">
-      <div className="p-6 sm:p-9">
-        <p className="eyebrow text-gold">{problem.title}</p>
-        <QuestionPrompt className="mt-3 text-2xl font-semibold leading-snug sm:text-4xl" prompt={question.prompt} />
-        {!capabilityReady && (
-          <div id="solo-c-capability-help" className="notice-error mt-5" role="alert">
-            <CircleAlert size={16} className="shrink-0" />
-            <span>{CODING_CAPABILITY_MESSAGE}</span>
-          </div>
-        )}
-        {isDevelopmentBuild ? (
-          <CRunnerProgress status={runnerStatus} error={runnerError} onRetry={run} retryLabel="retry tests" />
-        ) : (
-          <div className="mt-5">
-            <CRunnerStatusLine
-              status={runnerStatus}
-              error={runnerError}
-              outcome={outcome}
-              active={runPending}
-              onRetry={run}
-            />
-          </div>
-        )}
-        <div className="mt-7 border border-line">
-          <div className="border-b border-line bg-ink px-4 py-3 font-mono text-xs text-gold">
-            locked · {problem.functionSignature} {"{"}
-          </div>
-          <Editor
-            height="min(52vh, 500px)"
-            language="c"
-            theme="vs-dark"
-            value={code}
-            onChange={(value) => setCode(value ?? "")}
-            options={{
-              minimap: { enabled: false },
-              readOnly: runPending || locked,
-              wordWrap: "on",
-              scrollBeyondLastLine: false,
-            }}
-          />
-          <div className="flex items-center justify-between gap-3 border-t border-line p-4">
-            <span className="text-xs text-muted">Run the reviewed tests when you are ready.</span>
-            <button
-              className="button button-primary"
-              onClick={run}
-              disabled={!capabilityReady || connection !== "connected" || runPending || locked || !code.trim()}
-              aria-describedby={!capabilityReady ? "solo-c-capability-help" : undefined}
-            >
-              <Play size={15} /> {runPending ? "running…" : locked ? "answer locked" : "run tests"}
-            </button>
-          </div>
-        </div>
-        {outcome && (
-          <div className="mt-5 rounded border border-line p-4 text-sm" aria-live="polite">
-            <p className="eyebrow">runner result</p>
-            <p className="mt-2">
-              {outcome.kind === "success" && outcome.passed
-                ? "all tests passed"
-                : outcome.kind === "success"
-                  ? "tests need attention"
-                  : outcome.kind === "timeout"
-                    ? `${outcome.phase} timed out`
-                    : outcome.kind}
-            </p>
-            {outcome.tests.length > 0 && (
-              <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                {outcome.tests.map((test) => (
-                  <div key={test.index} className="flex items-center justify-between rounded border border-line px-3 py-2">
-                    <span>{test.name}</span>
-                    <span className={test.passed ? "text-green-300" : "text-red-300"}>
-                      {test.passed ? "PASS" : "FAIL"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {(outcome.kind !== "success" || !outcome.passed) && (
-              <p className="mt-3 text-xs text-muted">This attempt stayed unlocked. Fix the code or retry the run.</p>
-            )}
-          </div>
-        )}
-      </div>
+    <article className="panel p-4 sm:p-7">
+      <QuestionBody question={question} />
+      <form className="mt-5" onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy && answer.trim()) submit(answer);
+      }}>
+        <fieldset disabled={busy}>
+          <legend className="field-label mb-2">{answerLabel}</legend>
+          {question.type === "multiple-choice" ? (
+            <div className="grid gap-2">
+              {question.options?.map(({ id, label }) => (
+                <label
+                  key={id}
+                  className={`answer-option cursor-pointer focus-within:outline focus-within:outline-gold ${
+                    answer === id ? "answer-option-active" : ""
+                  }`}
+                >
+                  <input type="radio" name="solo-answer" value={id} checked={answer === id}
+                    onChange={() => setAnswer(id)} className="accent-gold" />
+                  <span className="whitespace-pre-wrap break-words text-sm">{id.toUpperCase()}. {label}</span>
+                </label>
+              ))}
+            </div>
+          ) : question.type === "code-output" ? (
+            <textarea className="field font-mono" aria-label={answerLabel} rows={3}
+              value={answer} onChange={(event) => setAnswer(event.target.value)} maxLength={4096}
+              autoCapitalize="off" spellCheck={false} />
+          ) : (
+            <input className="field font-mono" aria-label={answerLabel} value={answer}
+              onChange={(event) => setAnswer(event.target.value)} maxLength={4096}
+              inputMode={question.type === "numeric" ? "decimal" : undefined}
+              autoCapitalize="off" spellCheck={false} />
+          )}
+        </fieldset>
+        <button className="button button-primary mt-4" type="submit" disabled={busy || !answer.trim()}>
+          <Check size={16} aria-hidden="true" /> Check answer
+        </button>
+      </form>
     </article>
   );
 };
-const SoloControl = ({
-  question,
-  answer,
-  setAnswer,
-  ordered,
-  setOrdered,
-}: {
-  question: PublicQuestion;
-  answer: string | number | boolean | string[];
-  setAnswer: (answer: string | number | boolean | string[]) => void;
-  ordered: string[];
-  setOrdered: (items: string[]) => void;
-}) => {
-  if (question.type === "multiple-choice")
-    return (
-      <div className="mt-8 grid gap-3">
-        {question.options?.map((option) => (
-          <button
-            key={option.id}
-            className={`answer-option ${answer === option.id ? "answer-option-active" : ""}`}
-            onClick={() => setAnswer(option.id)}
-          >
-            <span className="option-key">{option.id}</span>
-            {option.label}
-          </button>
-        ))}
+
+const formatAnswer = (question: PublicQuestion, answer: PublicAnswer) => {
+  if (Array.isArray(answer)) return answer.join(question.type === "code-output" ? "\n" : " or ");
+  if (question.type === "multiple-choice") return question.options?.find(({ id }) => id === answer)?.label ?? String(answer);
+  return String(answer);
+};
+
+const Reveal = ({ question, result, busy, final, next }: {
+  question: RevealedQuestion;
+  result: SoloResult;
+  busy: boolean;
+  final: boolean;
+  next: () => void;
+}) => (
+  <article className="panel p-4 sm:p-7">
+    <h1 className="display text-3xl">{result.correct ? "Correct" : "Not quite"}</h1>
+    <dl className="mt-4 grid gap-3 sm:grid-cols-2">
+      <div className="min-w-0 rounded border border-line bg-ink p-3">
+        <dt className="field-label">Your answer</dt>
+        <dd className="mt-2 whitespace-pre-wrap break-words font-mono text-sm">{formatAnswer(question, result.answer)}</dd>
       </div>
-    );
-  if (
-    question.type === "ordered-sequence" ||
-    (question.type === "graph" && ["bfs-order", "dfs-order", "adjacency"].includes(question.operation ?? ""))
-  )
-    return (
-      <div className="mt-8 grid gap-2">
-        {(question.type === "graph" ? question.graph?.nodes : question.items)?.map((item) => (
-          <button
-            key={item.id}
-            className={`answer-option ${ordered.includes(item.id) ? "opacity-40" : ""}`}
-            disabled={ordered.includes(item.id)}
-            onClick={() => setOrdered([...ordered, item.id])}
-          >
-            <span className="option-key">{ordered.indexOf(item.id) + 1 || "·"}</span>
-            {item.label}
-          </button>
-        ))}
+      <div className="min-w-0 rounded border border-line bg-ink p-3">
+        <dt className="field-label">Expected answer</dt>
+        <dd className="mt-2 whitespace-pre-wrap break-words font-mono text-sm">{formatAnswer(question, question.answer)}</dd>
       </div>
-    );
-  if (question.type === "graph" && question.operation === "reachability")
-    return (
-      <div className="mt-8 grid gap-2 sm:grid-cols-2">
-        <button
-          className={`answer-option ${answer === true ? "answer-option-active" : ""}`}
-          onClick={() => setAnswer(true)}
-        >
-          <span className="option-key">yes</span>reachable
-        </button>
-        <button
-          className={`answer-option ${answer === false ? "answer-option-active" : ""}`}
-          onClick={() => setAnswer(false)}
-        >
-          <span className="option-key">no</span>not reachable
-        </button>
-      </div>
-    );
-  return (
-    <textarea
-      className="field mt-8 min-h-28 font-mono"
-      value={typeof answer === "string" || typeof answer === "number" ? answer : ""}
-      onChange={(event) => setAnswer(event.target.value)}
-      placeholder={question.type === "numeric" ? "enter a number" : "type your answer"}
-    />
-  );
-};
-const hasAnswer = (question: PublicQuestion, answer: string | number | boolean | string[], ordered: string[]) => {
-  if (
-    question.type === "ordered-sequence" ||
-    (question.type === "graph" && ["bfs-order", "dfs-order", "adjacency"].includes(question.operation ?? ""))
-  )
-    return (
-      ordered.length ===
-      (question.type === "ordered-sequence"
-        ? (question.orderLength ?? question.items?.length ?? 0)
-        : (question.answerLength ?? question.graph?.nodes.length ?? 0))
-    );
-  if (question.type === "graph" && question.operation === "reachability") return typeof answer === "boolean";
-  return String(answer).trim().length > 0;
-};
-const QuestionArtifact = ({ question }: { question: PublicQuestion }) => {
-  if (question.type === "code-output")
-    return (
-      <pre className="code-editor mt-8" aria-label="curated C code">
-        <code>{question.code}</code>
-      </pre>
-    );
-  if (question.type !== "graph" || !question.graph) return null;
-  const positions = new Map(question.graph.nodes.map((node) => [node.id, node]));
-  return (
-    <div className="graph-card mt-8">
-      <p id={`solo-graph-description-${question.id}`} className="sr-only">
-        {graphTextAlternative(question.graph)} Question: apply the displayed graph operation and node order.
-      </p>
-      <svg
-        className="graph-svg"
-        viewBox="0 0 100 100"
-        role="img"
-        aria-label={`${question.graph.directed ? "Directed" : "Undirected"} graph diagram`}
-        aria-describedby={`solo-graph-description-${question.id}`}
-      >
-        <defs>
-          <marker id={`solo-arrow-${question.id}`} markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-            <path d="M0,0 L6,3 L0,6 z" fill="currentColor" />
-          </marker>
-        </defs>
-        {question.graph.edges.map((edge, index) => {
-          const from = positions.get(edge.from);
-          const to = positions.get(edge.to);
-          if (!from || !to) return null;
-          const points = graphEdgePoints(from, to);
-          return (
-            <line
-              key={`${edge.from}-${edge.to}-${index}`}
-              {...points}
-              markerEnd={question.graph?.directed ? `url(#solo-arrow-${question.id})` : undefined}
-            />
-          );
-        })}
-        {question.graph.nodes.map((node) => (
-          <g key={node.id} transform={`translate(${node.x} ${node.y})`}>
-            <circle r="6" />
-            <text y="1.5">{node.label}</text>
-          </g>
-        ))}
-      </svg>
-      <p className="graph-caption">{question.graph.directed ? "arrows show direction" : "undirected edges"}</p>
-    </div>
-  );
-};
-const formatAnswer = (answer: PublicAnswer) => {
-  if (typeof answer === "object" && !Array.isArray(answer))
-    return answer.passed ? "Passed all tests" : `Did not pass (${answer.outcome.replace("-", " ")})`;
-  return Array.isArray(answer) ? answer.join(" → ") : String(answer);
-};
-const topicName = (id: string) => TOPICS.find((topic) => topic.id === id)?.label ?? id;
-const Shell = ({ children }: { children: React.ReactNode }) => (
-  <div className="min-h-screen bg-ink text-cream">
-    <header className="mx-auto flex max-w-7xl items-center justify-between border-b border-line px-5 py-5 sm:px-8">
-      <Link to="/" className="flex items-center gap-3">
-        <span className="grid size-8 place-items-center rounded bg-gold font-black text-ink">FE</span>
-        <span className="font-mono text-sm font-bold tracking-[.18em]">ARENA</span>
-      </Link>
-      <AppSettings />
-    </header>
-    {children}
-  </div>
+    </dl>
+    <h2 className="mt-5 font-mono text-sm font-bold">Worked solution</h2>
+    <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-muted">{question.explanation}</p>
+    <p className="mt-3 text-sm text-muted">Assumptions: {question.assumptions.join(" ")}</p>
+    <p className="mt-3 text-sm text-muted">
+      {/^https?:\/\//i.test(question.provenance.source) ? (
+        <a className="text-gold underline" href={question.provenance.source} target="_blank" rel="noreferrer">
+          Source
+        </a>
+      ) : question.provenance.source}: {question.provenance.note}
+    </p>
+    <details className="mt-4 text-sm">
+      <summary className="cursor-pointer text-muted">Review question</summary>
+      <div className="mt-2"><QuestionBody question={question} inReveal /></div>
+    </details>
+    <button className="button button-primary mt-5" disabled={busy} onClick={next}>
+      {final ? "Finish practice" : "Next question"} <ArrowRight size={16} aria-hidden="true" />
+    </button>
+  </article>
 );

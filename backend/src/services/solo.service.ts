@@ -1,226 +1,108 @@
 import {
-  calculateScore,
   gradeQuestion,
-  QUESTION_TIMER_MAX_SECONDS,
-  TOPICS,
-  CodingRunResultSchema,
-  emptyTopicPerformance,
-  QuestionAttemptSchema,
-  type TopicPerformance,
-  type MatchConfig,
+  isValidDraft,
+  seededShuffle,
+  type Question,
   type QuestionAttempt,
-  type PublicQuestion,
-  type ScoreBreakdown,
-  type TopicId,
+  type SoloStartSchema,
+  type SoloStateSchema,
 } from "../../../shared/domain.js";
 import { publicQuestion, questionRepository, revealedQuestion } from "./question-bank.service.js";
 
-export type SoloState = {
-  phase: "QUESTION" | "RESULT" | "COMPLETE";
-  question: PublicQuestion | null;
-  revealedQuestion: ReturnType<typeof revealedQuestion> | null;
-  questionStartedAt: number | null;
-  questionEndsAt: number | null;
-  result: { correct: boolean; score: ScoreBreakdown } | null;
-  topicSummary: Record<string, TopicPerformance>;
-  runScore: number;
-  runCorrect: number;
-  runTotal: number;
-};
-type SoloRecord = {
-  state: SoloState;
-  ids: string[];
-  index: number;
-  timer: ReturnType<typeof setTimeout> | undefined;
-  timerSeconds: number;
-};
+type SoloStartRequest = ReturnType<typeof SoloStartSchema.parse>;
+export type SoloState = ReturnType<typeof SoloStateSchema.parse>;
+type SoloRecord = { state: SoloState; questions: Question[] };
+type EmitState = (state: SoloState) => void;
 const sessions = new Map<string, SoloRecord>();
-const initial = (): SoloState => ({
-  phase: "QUESTION",
-  question: null,
-  revealedQuestion: null,
-  questionStartedAt: null,
-  questionEndsAt: null,
-  result: null,
-  topicSummary: Object.fromEntries(TOPICS.map((topic) => [topic.id, emptyTopicPerformance()])),
-  runScore: 0,
-  runCorrect: 0,
-  runTotal: 0,
-});
-const clearTimer = (record: SoloRecord) => {
-  if (record.timer) clearTimeout(record.timer);
-  record.timer = undefined;
-};
-const clearSoloRecord = (record: SoloRecord) => {
-  clearTimer(record);
-  for (const [sessionId, current] of sessions) {
-    if (current === record) sessions.delete(sessionId);
+
+const isSoloQuestion = (question: Question | undefined): question is Question =>
+  !!question && question.published !== false &&
+  (question.type === "multiple-choice" ||
+    question.type === "numeric" ||
+    question.type === "short-answer" ||
+    question.type === "code-output");
+
+export const startSolo = (sessionId: string, request: SoloStartRequest, emit: EmitState) => {
+  const unavailableRetryIds: string[] = [];
+  let questions: Question[];
+  if ("retryIds" in request) {
+    questions = [];
+    for (const id of new Set(request.retryIds)) {
+      const question = questionRepository.get(id);
+      if (isSoloQuestion(question)) questions.push(question);
+      else unavailableRetryIds.push(id);
+    }
+  } else {
+    const eligible = questionRepository.list(request.topicIds).filter(isSoloQuestion);
+    questions = seededShuffle(eligible, `solo:${sessionId}:${Date.now()}`).slice(0, request.count);
+    if (!questions.length)
+      return { ok: false as const, error: "No reviewed practice questions are available for those topics." };
   }
-};
-const sendQuestion = (record: SoloRecord, emit: (state: SoloState) => void) => {
-  clearTimer(record);
-  const question = questionRepository.get(record.ids[record.index] ?? "");
-  if (!question) {
-    record.state.phase = "COMPLETE";
-    record.state.question = null;
-    emit(record.state);
-    clearSoloRecord(record);
-    return;
-  }
-  const now = Date.now();
-  record.state = {
-    ...record.state,
-    phase: "QUESTION",
-    question: publicQuestion(question),
+
+  const first = questions[0];
+  const state: SoloState = {
+    phase: first ? "QUESTION" : "COMPLETE",
+    question: first ? publicQuestion(first) : null,
     revealedQuestion: null,
-    questionStartedAt: now,
-    questionEndsAt: now + record.timerSeconds * 1000,
     result: null,
+    topicSummary: {},
+    totalQuestions: questions.length,
+    runCorrect: 0,
+    runTotal: 0,
+    unavailableRetryIds,
   };
-  emit(record.state);
-  record.timer = setTimeout(() => finishQuestion(record, emit, false), record.timerSeconds * 1000);
-};
-const finishQuestion = (
-  record: SoloRecord,
-  emit: (state: SoloState) => void,
-  correct: boolean,
-  score: ScoreBreakdown = { correctness: 0, speedBonus: 0, total: 0 },
-) => {
-  clearTimer(record);
-  const question = questionRepository.get(record.ids[record.index] ?? "");
-  if (!question) return;
-  const responseMs = Math.max(0, Date.now() - (record.state.questionStartedAt ?? Date.now()));
-  record.state.phase = "RESULT";
-  record.state.question = null;
-  record.state.revealedQuestion = revealedQuestion(question);
-  record.state.questionStartedAt = null;
-  record.state.questionEndsAt = null;
-  record.state.result = { correct, score };
-  record.state.runTotal += 1;
-  if (correct) {
-    record.state.runCorrect += 1;
-    record.state.runScore += score.total;
-  }
-  const topicId = question.topicId;
-  const summary = record.state.topicSummary[topicId] ?? emptyTopicPerformance();
-  const attempted = summary.attempted + 1;
-  record.state.topicSummary[topicId] = {
-    attempted,
-    correct: summary.correct + (correct ? 1 : 0),
-    incorrect: summary.incorrect + (correct ? 0 : 1),
-    accuracy: (summary.correct + (correct ? 1 : 0)) / attempted,
-    score: summary.score + score.total,
-    responseMs: summary.responseMs + responseMs,
-  };
-  emit(record.state);
+  if (first) sessions.set(sessionId, { questions, state });
+  else sessions.delete(sessionId);
+  emit(state);
+  return { ok: true as const };
 };
 
-export const startSolo = (
-  sessionId: string,
-  topicIds: TopicId[],
-  count: number,
-  timerSeconds: number,
-  emit: (state: SoloState) => void,
-  supportsCoding = true,
-) => {
-  if (!supportsCoding)
-    return {
-      ok: false as const,
-      error: "Solo practice includes browser C rounds. Enable cross-origin isolation and warm the C runner first.",
-    };
-  const config: MatchConfig = {
-    topicIds,
-    roundCount: Math.min(5, Math.max(1, count)),
-    questionTimerSeconds: Math.min(QUESTION_TIMER_MAX_SECONDS, Math.max(30, timerSeconds)),
-  };
-  const questions = questionRepository.select(
-    `solo:${sessionId}:${Date.now()}`,
-    config.roundCount,
-    config.topicIds,
-    true,
-  );
-  if (questions.length !== config.roundCount)
-    return { ok: false as const, error: "There are not enough reviewed questions for that topic selection." };
-  clearSolo(sessionId);
-  const record: SoloRecord = {
-    state: initial(),
-    ids: questions.map((question) => question.id),
-    index: 0,
-    timer: undefined,
-    timerSeconds: config.questionTimerSeconds,
-  };
-  sessions.set(sessionId, record);
-  sendQuestion(record, emit);
-  return { ok: true as const };
-};
-export const soloCodingComplete = (
-  sessionId: string,
-  result: unknown,
-  emit: (state: SoloState) => void,
-) => {
+export const soloSubmit = (sessionId: string, attempt: QuestionAttempt, emit: EmitState) => {
   const record = sessions.get(sessionId);
-  const question = record && questionRepository.get(record.ids[record.index] ?? "");
-  if (!record || !question || question.type !== "coding" || record.state.phase !== "QUESTION")
-    return { ok: false as const, error: "Coding results are not accepted right now." };
-  const parsed = CodingRunResultSchema.safeParse(result);
-  if (!parsed.success) return { ok: false as const, error: "That coding result is invalid." };
-  if (record.state.questionEndsAt !== null && record.state.questionEndsAt <= Date.now()) {
-    finishQuestion(record, emit, false);
-    return { ok: false as const, error: "Question time has expired." };
-  }
-  if (parsed.data.questionId !== question.id)
-    return { ok: false as const, error: "That coding question is no longer active." };
-  if (parsed.data.outcome !== "success")
-    return { ok: false as const, error: "That browser run did not complete. Retry the coding run." };
-  if (!parsed.data.passed) {
-    emit(record.state);
-    return { ok: true as const, retryable: true as const };
-  }
-  const elapsedMs = Math.max(0, Date.now() - (record.state.questionStartedAt ?? Date.now()));
-  const score = calculateScore(parsed.data.passed, elapsedMs, record.timerSeconds * 1000);
-  finishQuestion(record, emit, parsed.data.passed, score);
-  return { ok: true as const, score };
-};
-export const soloSubmit = (sessionId: string, attempt: QuestionAttempt, emit: (state: SoloState) => void) => {
-  const record = sessions.get(sessionId);
-  const question = record && questionRepository.get(record.ids[record.index] ?? "");
+  const question = record?.questions[record.state.runTotal];
   if (!record || !question || record.state.phase !== "QUESTION")
     return { ok: false as const, error: "Solo practice is not accepting an answer." };
-  if (question.type === "coding")
-    return { ok: false as const, error: "Use the browser coding runner for this question." };
-  const parsed = QuestionAttemptSchema.safeParse(attempt);
-  if (!parsed.success || parsed.data.questionId !== question.id)
+  if (attempt.questionId !== question.id)
     return { ok: false as const, error: "That answer does not match the active question." };
-  if (record.state.questionEndsAt !== null && record.state.questionEndsAt <= Date.now()) {
-    finishQuestion(record, emit, false);
-    return { ok: false as const, error: "Question time has expired." };
-  }
-  const correct = gradeQuestion(question, parsed.data);
-  const elapsed = Math.max(0, Date.now() - (record.state.questionStartedAt ?? Date.now()));
-  finishQuestion(record, emit, correct, calculateScore(correct, elapsed, record.timerSeconds * 1000));
+  if (!isValidDraft(question, attempt.answer))
+    return { ok: false as const, error: "Enter your answer in the requested format." };
+
+  const { state } = record;
+  const correct = gradeQuestion(question, attempt);
+  const topicResult = state.topicSummary[question.topicId] ?? { attempted: 0, correct: 0 };
+  record.state = {
+    ...state,
+    phase: "RESULT",
+    question: null,
+    revealedQuestion: revealedQuestion(question),
+    result: { correct, answer: attempt.answer },
+    runTotal: state.runTotal + 1,
+    runCorrect: state.runCorrect + Number(correct),
+    topicSummary: {
+      ...state.topicSummary,
+      [question.topicId]: { attempted: topicResult.attempted + 1, correct: topicResult.correct + Number(correct) },
+    },
+  };
+  emit(record.state);
   return { ok: true as const };
 };
-export const soloNext = (sessionId: string, emit: (state: SoloState) => void) => {
+
+export const soloNext = (sessionId: string, emit: EmitState) => {
   const record = sessions.get(sessionId);
   if (!record || record.state.phase !== "RESULT") return false;
-  record.index += 1;
-  if (record.index >= record.ids.length) {
-    record.state.phase = "COMPLETE";
-    record.state.question = null;
-    record.state.revealedQuestion = null;
-    emit(record.state);
-    clearSoloRecord(record);
-    return true;
-  }
-  sendQuestion(record, emit);
+  const next = record.questions[record.state.runTotal];
+  record.state = {
+    ...record.state,
+    phase: next ? "QUESTION" : "COMPLETE",
+    question: next ? publicQuestion(next) : null,
+    revealedQuestion: null,
+    result: null,
+  };
+  if (!next) sessions.delete(sessionId);
+  emit(record.state);
   return true;
 };
-export const clearSolo = (sessionId: string) => {
-  const record = sessions.get(sessionId);
-  if (record) clearTimer(record);
-  sessions.delete(sessionId);
-};
+
+export const clearSolo = (sessionId: string) => sessions.delete(sessionId);
 export const soloSessionCountForTests = () => sessions.size;
-export const clearSoloForTests = () => {
-  for (const id of sessions.keys()) clearSolo(id);
-};
+export const clearSoloForTests = () => sessions.clear();

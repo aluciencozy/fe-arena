@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { MatchConfig, MatchSource } from "../../../shared/domain.js";
+import { DEFAULT_ROUND_COUNT, PAUSE_SECONDS, TOPICS, type MatchConfig, type MatchSource } from "../../../shared/domain.js";
+
+export const duelConfig: MatchConfig = {
+  topicIds: TOPICS.map((topic) => topic.id),
+  roundCount: DEFAULT_ROUND_COUNT,
+  questionTimerSeconds: 90,
+  includeCoding: false,
+};
 
 export type RoomSeat = {
   seatId: string;
@@ -7,6 +14,7 @@ export type RoomSeat = {
   reconnectToken: string;
   socketId: string | null;
   connected: boolean;
+  reconnectExpiresAt?: number;
   /** Set only by a server-verified Auth token; never accepted from room payloads. */
   authUserId?: string;
 };
@@ -24,11 +32,7 @@ const socketSeats = new Map<string, { roomId: string; seatId: string }>();
 const tokenSeats = new Map<string, { roomId: string; seatId: string }>();
 const privateRoomRequests = new Map<
   string,
-  {
-    username: string;
-    config: MatchConfig;
-    created: { metadata: RoomMetadata; seat: RoomSeat };
-  }
+  { username: string; created: { metadata: RoomMetadata; seat: RoomSeat } }
 >();
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -41,7 +45,7 @@ export const generateRoomId = () => {
   return id;
 };
 
-export const createRoom = (source: MatchSource, config: MatchConfig, hostName: string) => {
+export const createRoom = (source: MatchSource, hostName: string) => {
   const seat: RoomSeat = {
     seatId: randomUUID(),
     name: hostName.trim(),
@@ -49,27 +53,28 @@ export const createRoom = (source: MatchSource, config: MatchConfig, hostName: s
     socketId: null,
     connected: false,
   };
-  const metadata: RoomMetadata = { roomId: generateRoomId(), source, hostSeatId: seat.seatId, config };
+  const metadata: RoomMetadata = { roomId: generateRoomId(), source, hostSeatId: seat.seatId, config: duelConfig };
   rooms.set(metadata.roomId, { metadata, seats: [seat], acceptingNewGuests: true });
   tokenSeats.set(seat.reconnectToken, { roomId: metadata.roomId, seatId: seat.seatId });
   return { metadata, seat };
 };
 
-export const createPrivateRoom = (requestId: string, config: MatchConfig, hostName: string) => {
+export const createPrivateRoom = (requestId: string, hostName: string, currentRoomId?: string) => {
   const username = hostName.trim();
   const existing = privateRoomRequests.get(requestId);
   if (existing) {
     const room = getRoom(existing.created.metadata.roomId);
     const seat = room?.seats.find((candidate) => candidate.seatId === existing.created.seat.seatId);
     if (room && seat) {
-      if (existing.username !== username || JSON.stringify(existing.config) !== JSON.stringify(config))
+      if (existing.username !== username || (currentRoomId && currentRoomId !== room.metadata.roomId))
         return { ok: false as const, error: "This room creation request was already used." };
       return { ok: true as const, created: { metadata: room.metadata, seat } };
     }
     privateRoomRequests.delete(requestId);
   }
-  const created = createRoom("private", config, username);
-  privateRoomRequests.set(requestId, { username, config, created });
+  if (currentRoomId) return { ok: false as const, error: "Leave the current match before creating another room." };
+  const created = createRoom("private", username);
+  privateRoomRequests.set(requestId, { username, created });
   return { ok: true as const, created };
 };
 
@@ -94,9 +99,13 @@ export const getRoomForSocket = (socketId: string) => socketSeats.get(socketId)?
 export const attachSeat = (roomId: string, seat: RoomSeat, socketId: string) => {
   const record = getRoom(roomId);
   if (!record) return false;
-  if (seat.socketId) socketSeats.delete(seat.socketId);
+  const existing = socketSeats.get(socketId);
+  if (existing && (existing.roomId !== record.metadata.roomId || existing.seatId !== seat.seatId)) return false;
+  if (seat.socketId && seat.socketId !== socketId) return false;
+  if (seat.reconnectExpiresAt !== undefined && seat.reconnectExpiresAt <= Date.now()) return false;
   seat.socketId = socketId;
   seat.connected = true;
+  delete seat.reconnectExpiresAt;
   socketSeats.set(socketId, { roomId: record.metadata.roomId, seatId: seat.seatId });
   return true;
 };
@@ -137,6 +146,8 @@ export const reconnectRoom = (roomIdInput: string, token: string, socketId: stri
   const seat = getSeat(roomId, location.seatId);
   const metadata = getMetadata(roomId);
   if (!seat || !metadata) return { ok: false as const, error: "That match has expired." };
+  if (seat.reconnectExpiresAt !== undefined && seat.reconnectExpiresAt <= Date.now())
+    return { ok: false as const, error: "That guest seat has expired." };
   if (seat.socketId && seat.socketId !== socketId)
     return { ok: false as const, error: "That guest seat is connected elsewhere." };
   attachSeat(roomId, seat, socketId);
@@ -151,6 +162,7 @@ export const disconnectSocket = (socketId: string) => {
   if (!seat) return null;
   seat.socketId = null;
   seat.connected = false;
+  seat.reconnectExpiresAt = Date.now() + PAUSE_SECONDS * 1000;
   return { roomId: location.roomId, seat };
 };
 

@@ -13,13 +13,9 @@ import {
   reconnectRoom,
   removeSeat,
 } from "./room.service.js";
-import { TOPICS, type MatchConfig } from "../../../shared/domain.js";
-
-const config: MatchConfig = { topicIds: [TOPICS[0].id], roundCount: 5, questionTimerSeconds: 60 };
-
 test("stable guest seats restore with the reconnect token", () => {
   clearRoomsForTests();
-  const created = createRoom("private", config, "Host");
+  const created = createRoom("private", "Host");
   attachSeat(created.metadata.roomId, created.seat, "socket-host");
   const joined = joinRoom(created.metadata.roomId, "Guest", "socket-guest");
   assert.equal(joined.ok, true);
@@ -40,21 +36,21 @@ test("stable guest seats restore with the reconnect token", () => {
 test("private room creation reuses a request id without creating another room", () => {
   clearRoomsForTests();
   const requestId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const first = createPrivateRoom(requestId, config, "Host");
-  const second = createPrivateRoom(requestId, config, "Host");
+  const first = createPrivateRoom(requestId, "Host");
+  const second = createPrivateRoom(requestId, "Host");
   assert.equal(first.ok, true);
   assert.equal(second.ok, true);
   if (!first.ok || !second.ok) return;
   assert.equal(second.created.metadata.roomId, first.created.metadata.roomId);
   assert.equal(getSeats(first.created.metadata.roomId).length, 1);
-  assert.equal(createPrivateRoom(requestId, config, "Other").ok, false);
+  assert.equal(createPrivateRoom(requestId, "Other").ok, false);
   clearRoomsForTests();
 });
 
 test("removing a seat cannot touch a different room", () => {
   clearRoomsForTests();
-  const first = createRoom("private", config, "One");
-  const second = createRoom("private", config, "Two");
+  const first = createRoom("private", "One");
+  const second = createRoom("private", "Two");
   const removed = removeSeat(first.metadata.roomId, first.seat.seatId);
   assert.equal(removed?.roomId, first.metadata.roomId);
   assert.equal(getSeats(second.metadata.roomId)[0]?.name, "Two");
@@ -63,7 +59,7 @@ test("removing a seat cannot touch a different room", () => {
 
 test("host ownership transfers to the remaining guest", () => {
   clearRoomsForTests();
-  const created = createRoom("private", config, "Host");
+  const created = createRoom("private", "Host");
   const joined = joinRoom(created.metadata.roomId, "Guest", "socket-guest");
   assert.equal(joined.ok, true);
   if (!joined.ok) return;
@@ -74,7 +70,7 @@ test("host ownership transfers to the remaining guest", () => {
 
 test("auth identity binding clears when the account signs out", () => {
   clearRoomsForTests();
-  const created = createRoom("private", config, "Host");
+  const created = createRoom("private", "Host");
   attachSeat(created.metadata.roomId, created.seat, "socket-host");
   assert.equal(
     bindSeatAuthIdentity(created.metadata.roomId, created.seat.seatId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),

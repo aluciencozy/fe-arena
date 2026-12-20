@@ -6,12 +6,14 @@ import { setAccountHistoryRepository } from "./services/account-history.service.
 import { createAuthVerifier } from "./services/auth.service.js";
 import {
   isQuestionBankReady,
+  inMemoryQuestionRepository,
   loadQuestionRepository,
   questionBankStats,
   setQuestionRepository,
 } from "./services/question-bank.service.js";
 import { setMatchRepository } from "./services/match.service.js";
 import { registerHandlers } from "./sockets/handlers.js";
+import { registerWarmups } from "./sockets/warmup.js";
 import type { RuntimeConfig } from "./config.js";
 import { FixedWindowLimiter, isAllowedOrigin } from "./security.js";
 
@@ -25,7 +27,6 @@ export const createServerRuntime = async (config: RuntimeConfig): Promise<Server
   const matchRepository = createMatchRepository();
   setMatchRepository(matchRepository);
   setAccountHistoryRepository(matchRepository);
-  // A configured Supabase question bank is intentionally fail-closed: serving a partial or stale bank in production is unsafe.
   const questionRepository = await loadQuestionRepository();
   setQuestionRepository(questionRepository);
   const questionBankSummary = questionBankStats();
@@ -39,7 +40,7 @@ export const createServerRuntime = async (config: RuntimeConfig): Promise<Server
     accountHistoryRepository: matchRepository,
     questionBank: {
       ready: isQuestionBankReady(questionRepository),
-      mode: config.supabase.configured ? "supabase" : "in-memory-fallback",
+      mode: questionRepository === inMemoryQuestionRepository ? "in-memory-fallback" : "supabase",
       publishedQuestions: questionBankSummary.total,
     },
     persistence: {
@@ -97,6 +98,7 @@ export const createServerRuntime = async (config: RuntimeConfig): Promise<Server
       else activeByAddress.delete(address);
     });
     registerHandlers(io, socket, authVerifier);
+    registerWarmups(socket);
   });
 
   let closed = false;

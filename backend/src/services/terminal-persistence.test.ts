@@ -9,16 +9,19 @@ import {
   leaveMatch,
   requestRematch,
   setMatchRepository,
+  skipReveal,
   submitAnswer,
   toggleReady,
   waitForMatchPersistenceForTests,
 } from "./match.service.js";
-import { questionRepository } from "./question-bank.service.js";
+import { inMemoryQuestionRepository, setQuestionRepository } from "./question-bank.service.js";
+import { duelTestRepository } from "./duel-test-fixture.js";
 import { attachSeat, clearRoomsForTests, createRoom, joinRoom } from "./room.service.js";
-import { ClientEventSchemas, type MatchConfig, type Question, type QuestionAttempt } from "../../../shared/domain.js";
+import { ClientEventSchemas, type QuestionAttempt } from "../../../shared/domain.js";
 
 const events = () => ({ emit: (_state: unknown) => undefined, message: (_text: string) => undefined });
-const config: MatchConfig = { topicIds: ["stacks"], roundCount: 1, questionTimerSeconds: 30 };
+test.beforeEach(() => setQuestionRepository(duelTestRepository));
+test.afterEach(() => setQuestionRepository(inMemoryQuestionRepository));
 
 class RecordingRepository implements MatchRepository {
   readonly snapshots: TerminalMatchSnapshot[] = [];
@@ -50,26 +53,13 @@ class DeferredRepository implements MatchRepository {
 }
 
 const setupRoom = () => {
-  const room = createRoom("private", config, "Host");
+  const room = createRoom("private", "Host");
   attachSeat(room.metadata.roomId, room.seat, "host-socket");
   const guest = joinRoom(room.metadata.roomId, "Guest", "guest-socket");
   assert.equal(guest.ok, true);
   if (!guest.ok) throw new Error("test room did not get a second seat");
   ensureMatch(room.metadata.roomId);
   return { room, guest };
-};
-
-const answerFor = (question: Question): string | number | boolean | string[] => {
-  if (question.type === "multiple-choice") return question.answer;
-  if (question.type === "numeric") return question.answer;
-  if (question.type === "short-answer") return question.answers[0]!;
-  if (question.type === "code-output") return question.output;
-  if (question.type === "coding") return [];
-  if (question.type === "ordered-sequence") return question.answerOrder;
-  if (question.operation === "reachability") return question.reachable!;
-  if (question.operation === "shortest-path") return question.distance!;
-  if (question.operation === "adjacency") return question.adjacentNodes!;
-  return question.answerOrder!;
 };
 
 const startMatch = () => {
@@ -79,20 +69,28 @@ const startMatch = () => {
   return { room, guest };
 };
 
-test("persists a completed result and maps an exact tie to draw", async (t) => {
+const nextQuestion = (roomId: string, host: string, guest: string) => {
+  assert.ok(skipReveal(roomId, host, events()).ok);
+  assert.ok(skipReveal(roomId, guest, events()).ok);
+};
+
+test("persists a completed result and maps equal accuracy with different response times to draw", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
   const repository = new RecordingRepository();
   setMatchRepository(repository);
   clearMatchesForTests();
   clearRoomsForTests();
   const { room, guest } = startMatch();
-  t.mock.timers.tick(3_000);
-  const questionId = getMatchState(room.metadata.roomId)?.question?.id;
-  assert.ok(questionId);
-  const wrong: QuestionAttempt = { questionId, answer: "not-the-answer" };
-  assert.equal(submitAnswer(room.metadata.roomId, room.seat.seatId, wrong, events()).ok, true);
-  assert.equal(submitAnswer(room.metadata.roomId, guest.seat.seatId, wrong, events()).ok, true);
-  t.mock.timers.tick(30_000);
+  for (let round = 0; round < 5; round++) {
+    t.mock.timers.tick(3_000);
+    const questionId = getMatchState(room.metadata.roomId)?.question?.id;
+    assert.ok(questionId);
+    const correct: QuestionAttempt = { questionId, answer: 0 };
+    assert.ok(submitAnswer(room.metadata.roomId, room.seat.seatId, correct, events()).ok);
+    t.mock.timers.tick(200);
+    assert.ok(submitAnswer(room.metadata.roomId, guest.seat.seatId, correct, events()).ok);
+    nextQuestion(room.metadata.roomId, room.seat.seatId, guest.seat.seatId);
+  }
   await waitForMatchPersistenceForTests();
   assert.equal(getMatchState(room.metadata.roomId)?.endReason, "completed");
   assert.equal(repository.snapshots[0]?.terminalOutcome, "draw");
@@ -131,11 +129,9 @@ test("ignores client-supplied scoring fields and persists only server results", 
   t.mock.timers.tick(3_000);
   const questionId = getMatchState(room.metadata.roomId)?.question?.id;
   assert.ok(questionId);
-  const question = questionRepository.get(questionId);
-  assert.ok(question);
   const forgedAttempt = ClientEventSchemas["match:submit"].parse({
     questionId,
-    answer: answerFor(question),
+    answer: 0,
     correct: false,
     score: { correctness: 0, speedBonus: 0, total: 0 },
     responseMs: 300_000,
@@ -143,10 +139,16 @@ test("ignores client-supplied scoring fields and persists only server results", 
   assert.deepEqual(Object.keys(forgedAttempt).sort(), ["answer", "questionId"]);
   assert.equal(submitAnswer(room.metadata.roomId, room.seat.seatId, forgedAttempt, events()).ok, true);
   assert.equal(
-    submitAnswer(room.metadata.roomId, guest.seat.seatId, { questionId, answer: "not-the-answer" }, events()).ok,
+    submitAnswer(room.metadata.roomId, guest.seat.seatId, { questionId, answer: 1 }, events()).ok,
     true,
   );
-  t.mock.timers.tick(30_000);
+  nextQuestion(room.metadata.roomId, room.seat.seatId, guest.seat.seatId);
+  for (let round = 1; round < 5; round++) {
+    t.mock.timers.tick(3_000);
+    const active = getMatchState(room.metadata.roomId)!;
+    t.mock.timers.tick(active.questionEndsAt! - Date.now());
+    nextQuestion(room.metadata.roomId, room.seat.seatId, guest.seat.seatId);
+  }
   await waitForMatchPersistenceForTests();
   const stored = repository.snapshots[0]!;
   assert.equal(stored.terminalOutcome, "completed");

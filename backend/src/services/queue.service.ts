@@ -1,31 +1,22 @@
 import { randomUUID } from "node:crypto";
-import {
-  PUBLIC_QUEUE_MAX_WAIT_SECONDS,
-  PUBLIC_QUESTION_SECONDS,
-  DEFAULT_ROUND_COUNT,
-  TOPICS,
-  type MatchConfig,
-} from "../../../shared/domain.js";
+import { PAUSE_SECONDS, PUBLIC_QUEUE_MAX_WAIT_SECONDS } from "../../../shared/domain.js";
 
 export type QueueEntry = {
   socketId: string;
   username: string;
   queuedAt: number;
-  supportsCoding: boolean;
   queueToken?: string;
+  warmupId?: string;
 };
-type StoredQueueEntry = QueueEntry & { queueToken: string; connected: boolean };
+export type StoredQueueEntry = QueueEntry & { queueToken: string; connected: boolean; expiresAt: number };
 const entries: StoredQueueEntry[] = [];
+export const waitingEntry = (socketId: string) =>
+  entries.find((entry) =>
+    entry.socketId === socketId && entry.connected && entry.expiresAt > Date.now());
 const queueTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const expiryHandlers = new Map<string, () => void>();
 export const QUEUE_NAME_TAKEN_MESSAGE =
   "That guest name is already waiting in the public queue. Choose a different name.";
-export const publicConfig: MatchConfig = {
-  topicIds: TOPICS.map((topic) => topic.id),
-  roundCount: DEFAULT_ROUND_COUNT,
-  questionTimerSeconds: PUBLIC_QUESTION_SECONDS,
-  includeCoding: true,
-};
 
 const clearTimer = (queueToken: string) => {
   const timer = queueTimers.get(queueToken);
@@ -46,71 +37,64 @@ const expire = (queueToken: string) => {
 
 const scheduleExpiry = (entry: StoredQueueEntry, onExpire?: () => void) => {
   if (onExpire) expiryHandlers.set(entry.queueToken, onExpire);
-  const delay = Math.max(0, entry.queuedAt + PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1000 - Date.now());
-  queueTimers.set(
-    entry.queueToken,
-    setTimeout(() => expire(entry.queueToken), delay),
-  );
+  const timer = setTimeout(() => expire(entry.queueToken), Math.max(0, entry.expiresAt - Date.now()));
+  timer.unref?.();
+  queueTimers.set(entry.queueToken, timer);
+};
+
+// A cancelled pairing preserves the warmup and queue token while waiting for an explicit requeue.
+export const retainQueueEntry = (entry: StoredQueueEntry, socketId = entry.socketId) => {
+  entry.socketId = socketId;
+  entry.connected = false;
+  entry.expiresAt = Math.max(entry.expiresAt, Date.now() + PAUSE_SECONDS * 1000);
+  entries.push(entry);
+  entries.sort((a, b) => a.queuedAt - b.queuedAt);
+  scheduleExpiry(entry);
 };
 
 export const enqueue = (entry: QueueEntry, onExpire?: () => void) => {
-  const existing = entry.queueToken
-    ? entries.find((candidate) => candidate.queueToken === entry.queueToken)
-    : undefined;
+  const now = Date.now();
+  for (const candidate of [...entries]) {
+    if (candidate.expiresAt <= now) expire(candidate.queueToken);
+  }
+  const username = entry.username.trim();
+  const normalizeName = (name: string) => name.toLocaleLowerCase("en-US");
+  const existing = entries.find((candidate) => entry.queueToken
+    ? candidate.queueToken === entry.queueToken
+    : candidate.socketId === entry.socketId && (candidate.connected || normalizeName(candidate.username) === normalizeName(username)));
   if (entry.queueToken && !existing) return { status: "expired" as const };
+  const normalizedUsername = normalizeName(existing?.username ?? username);
+  if (entries.some((candidate) => candidate !== existing && candidate.connected && normalizeName(candidate.username) === normalizedUsername))
+    return { status: "name-taken" as const };
+  let queued: StoredQueueEntry;
   if (existing) {
     if (existing.socketId !== entry.socketId) dequeue(entry.socketId);
     existing.socketId = entry.socketId;
-    existing.supportsCoding = entry.supportsCoding;
     existing.connected = true;
     if (onExpire) expiryHandlers.set(existing.queueToken, onExpire);
-    return {
-      status: "waiting" as const,
-      expiresAt: existing.queuedAt + PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1000,
-      queueToken: existing.queueToken,
+    queued = existing;
+  } else {
+    dequeue(entry.socketId);
+    queued = {
+      ...entry,
+      username,
+      queueToken: randomUUID(),
+      connected: true,
+      expiresAt: entry.queuedAt + PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1000,
     };
+    entries.push(queued);
+    scheduleExpiry(queued, onExpire);
   }
-
-  const existingForSocket = entries.find((candidate) => candidate.socketId === entry.socketId);
-  if (existingForSocket) {
-    existingForSocket.connected = true;
-    existingForSocket.supportsCoding = entry.supportsCoding;
-    if (onExpire) expiryHandlers.set(existingForSocket.queueToken, onExpire);
-    return {
-      status: "waiting" as const,
-      expiresAt: existingForSocket.queuedAt + PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1000,
-      queueToken: existingForSocket.queueToken,
-    };
+  const opponent = entries.find((candidate) => candidate !== queued && candidate.connected);
+  if (opponent) {
+    dequeue(opponent.socketId);
+    dequeue(queued.socketId);
+    return { status: "matched" as const, opponent, entry: queued };
   }
-
-  const username = entry.username.trim();
-  const normalizedUsername = username.toLocaleLowerCase("en-US");
-  if (entries.some((candidate) => candidate.username.trim().toLocaleLowerCase("en-US") === normalizedUsername))
-    return { status: "name-taken" as const };
-
-  dequeue(entry.socketId);
-  const normalized: StoredQueueEntry = {
-    ...entry,
-    username,
-    queueToken: entry.queueToken ?? randomUUID(),
-    connected: true,
-  };
-  const opponentIndex = entries.findIndex(
-    (candidate) => candidate.connected && candidate.supportsCoding === normalized.supportsCoding,
-  );
-  if (opponentIndex >= 0) {
-    const [opponent] = entries.splice(opponentIndex, 1);
-    if (!opponent) throw new Error("Queue opponent disappeared.");
-    clearTimer(opponent.queueToken);
-    return { status: "matched" as const, opponent, entry: normalized };
-  }
-
-  entries.push(normalized);
-  scheduleExpiry(normalized, onExpire);
   return {
     status: "waiting" as const,
-    expiresAt: normalized.queuedAt + PUBLIC_QUEUE_MAX_WAIT_SECONDS * 1000,
-    queueToken: normalized.queueToken,
+    expiresAt: queued.expiresAt,
+    queueToken: queued.queueToken,
   };
 };
 

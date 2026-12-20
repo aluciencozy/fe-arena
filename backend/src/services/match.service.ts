@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   calculateScore,
-  compareScores,
   gradeQuestion,
-  DEFAULT_ROUND_COUNT,
+  isValidDraft,
   PAUSE_SECONDS,
-  PUBLIC_QUESTION_SECONDS,
   REVEAL_SECONDS,
   TOPICS,
   emptyTopicPerformance,
@@ -14,17 +12,14 @@ import {
   type MatchPhase,
   type PublicQuestion,
   type QuestionAttempt,
+  type Question,
   type RevealedQuestion,
   type ScoreBreakdown,
   type CodingProgress,
-  type CodingProgressUpdate,
-  type CodingRunResult,
-  type CodingAnswer,
-  CodingRunResultSchema,
   QuestionAttemptSchema,
-  selectSeededQuestions,
 } from "../../../shared/domain.js";
-import { questionRepository, publicQuestion, revealedQuestion } from "./question-bank.service.js";
+import { publicQuestion, revealedQuestion } from "./question-bank.service.js";
+import { selectDuel } from "./pilot.js";
 import { closeRoomForNewGuests, getMetadata, getSeats, type RoomMetadata } from "./room.service.js";
 import { InMemoryMatchRepository } from "../persistence/in-memory-match.repository.js";
 import {
@@ -38,9 +33,10 @@ export type SubmissionPublic = {
   submitted: boolean;
   correct: boolean | null;
   score: ScoreBreakdown | null;
-  answer: string | number | boolean | string[] | CodingAnswer | null;
+  answer: QuestionAttempt["answer"] | null;
 };
 export type RoundHistory = { round: number; question: RevealedQuestion; submissions: Record<string, SubmissionPublic> };
+type OwnDraft = { answer: QuestionAttempt["answer"]; revision: number };
 export type MatchPublicState = {
   roomId: string;
   source: RoomMetadata["source"];
@@ -62,6 +58,7 @@ export type MatchPublicState = {
   codingReady: Record<string, boolean>;
   codingProgress: Record<string, CodingProgress>;
   submissions: Record<string, SubmissionPublic>;
+  ownDraft: OwnDraft | null;
   scores: Record<string, { total: number; correct: number; responseMs: number }>;
   topicSummary: Record<string, TopicPerformance>;
   winnerSeatId: string | null;
@@ -69,15 +66,17 @@ export type MatchPublicState = {
   history: RoundHistory[];
 };
 
-type MatchEvents = { emit: (state: MatchPublicState) => void; message: (text: string) => void };
+type MatchEvents = {
+  emit: (snapshotFor: (seatId: string) => MatchPublicState, onlySeatId?: string) => void;
+  message: (text: string) => void;
+};
 type MatchRecord = {
-  state: MatchPublicState;
+  state: Omit<MatchPublicState, "ownDraft" | "codingReady" | "codingProgress">;
   matchId: string;
   idempotencyKey: string;
   startedAt: number;
-  seed: string;
-  questionIds: string[];
-  usedQuestionIds: string[];
+  questions: Question[];
+  drafts: Map<string, OwnDraft>;
   roundResponseMs: Record<number, Record<string, number>>;
   terminalPersistence: "idle" | "pending" | "persisted";
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -97,17 +96,9 @@ export const waitForMatchPersistenceForTests = async () => {
 
 const emptySubmission = (): SubmissionPublic => ({ submitted: false, correct: null, score: null, answer: null });
 const seatIds = (roomId: string) => getSeats(roomId).map((seat) => seat.seatId);
-const namesById = (roomId: string) => Object.fromEntries(getSeats(roomId).map((seat) => [seat.seatId, seat.name]));
 const makeScores = (roomId: string) =>
   Object.fromEntries(getSeats(roomId).map((seat) => [seat.seatId, { total: 0, correct: 0, responseMs: 0 }]));
 const makeReady = (roomId: string) => Object.fromEntries(getSeats(roomId).map((seat) => [seat.seatId, false]));
-const makeCodingProgress = (roomId: string): Record<string, CodingProgress> =>
-  Object.fromEntries(
-    getSeats(roomId).map((seat) => [
-      seat.seatId,
-      { status: "idle", completedAt: null, passed: null, tests: [], outcome: null },
-    ]),
-  );
 const makeSubmissions = (roomId: string) =>
   Object.fromEntries(getSeats(roomId).map((seat) => [seat.seatId, emptySubmission()]));
 const makeRevealSkips = (roomId: string) => Object.fromEntries(getSeats(roomId).map((seat) => [seat.seatId, false]));
@@ -125,12 +116,8 @@ const syncSeats = (record: MatchRecord) => {
   for (const id of Object.keys(record.state.ready)) if (!ids.has(id)) delete record.state.ready[id];
   for (const id of Object.keys(record.state.rematchRequests)) if (!ids.has(id)) delete record.state.rematchRequests[id];
   for (const id of Object.keys(record.state.scores)) if (!ids.has(id)) delete record.state.scores[id];
-  for (const id of Object.keys(record.state.codingReady)) if (!ids.has(id)) delete record.state.codingReady[id];
-  for (const id of Object.keys(record.state.codingProgress)) if (!ids.has(id)) delete record.state.codingProgress[id];
   for (const id of Object.keys(record.state.submissions)) if (!ids.has(id)) delete record.state.submissions[id];
   for (const id of ids) {
-    record.state.codingReady[id] ??= false;
-    record.state.codingProgress[id] ??= { status: "idle", completedAt: null, passed: null, tests: [], outcome: null };
     record.state.ready[id] ??= false;
     record.state.rematchRequests[id] ??= false;
     record.state.scores[id] ??= { total: 0, correct: 0, responseMs: 0 };
@@ -138,56 +125,30 @@ const syncSeats = (record: MatchRecord) => {
   }
 };
 const ANSWER_VISIBLE_PHASES = new Set(["REVEAL", "RESULTS", "FORFEIT", "ABANDONED", "EXPIRED"]);
-const publicSnapshot = (state: MatchPublicState): MatchPublicState => {
-  const safeState = structuredClone(state);
-  if (!ANSWER_VISIBLE_PHASES.has(safeState.phase)) {
+const publicSnapshot = (record: MatchRecord, seatId?: string): MatchPublicState => {
+  const safeState: MatchPublicState = structuredClone({
+    ...record.state,
+    codingReady: {},
+    codingProgress: {},
+    ownDraft: null,
+  });
+  if (seatId && (safeState.phase === "QUESTION" || (safeState.phase === "PAUSED" && record.pausedFrom === "QUESTION")))
+    safeState.ownDraft = structuredClone(record.drafts.get(seatId) ?? null);
+  if (!ANSWER_VISIBLE_PHASES.has(safeState.phase) && record.pausedFrom !== "REVEAL") {
     safeState.revealedQuestion = null;
     safeState.history = [];
   }
-  if (["COUNTDOWN", "QUESTION", "PAUSED"].includes(safeState.phase)) {
+  if (safeState.phase === "QUESTION" || (safeState.phase === "PAUSED" && record.pausedFrom === "QUESTION")) {
     for (const submission of Object.values(safeState.submissions)) {
       submission.correct = null;
       submission.score = null;
       submission.answer = null;
     }
-    for (const progress of Object.values(safeState.codingProgress)) {
-      progress.passed = null;
-      progress.tests = [];
-      progress.outcome = null;
-    }
-    for (const playerId of Object.keys(safeState.scores))
-      safeState.scores[playerId] = { total: 0, correct: 0, responseMs: 0 };
-  }
-  if (safeState.phase === "REVEAL") {
-    for (const submission of Object.values(safeState.submissions)) submission.score = null;
-    for (const playerId of Object.keys(safeState.scores))
-      safeState.scores[playerId] = { total: 0, correct: 0, responseMs: 0 };
   }
   return safeState;
 };
-const emit = (record: MatchRecord, events: MatchEvents) => events.emit(publicSnapshot(record.state));
-const configFor = (metadata: RoomMetadata): MatchConfig =>
-  metadata.config ?? { topicIds: [], roundCount: DEFAULT_ROUND_COUNT, questionTimerSeconds: PUBLIC_QUESTION_SECONDS };
-const selectFreshQuestions = (seed: string, config: MatchConfig, previousIds: readonly string[]) => {
-  const includeCoding = config.includeCoding === true;
-  const eligible = questionRepository
-    .list()
-    .filter((question) =>
-      question.type === "coding"
-        ? includeCoding
-        : !config.topicIds.length || config.topicIds.includes(question.topicId),
-    );
-  const fresh = eligible.filter((question) => !previousIds.includes(question.id));
-  const pool = fresh.length >= config.roundCount ? fresh : eligible;
-  if (pool.length < config.roundCount) return [];
-  const selectionIncludesCoding =
-    includeCoding &&
-    (fresh.length < config.roundCount
-      ? pool.some((question) => question.type === "coding")
-      : fresh.some((question) => question.type === "coding"));
-  const selected = selectSeededQuestions(pool, seed, config.roundCount, config.topicIds, selectionIncludesCoding);
-  return selected.length === config.roundCount ? selected : [];
-};
+const emit = (record: MatchRecord, events: MatchEvents, onlySeatId?: string) =>
+  events.emit((seatId) => publicSnapshot(record, seatId), onlySeatId);
 const guestSessionOwner = (reconnectToken: string) => createHash("sha256").update(reconnectToken).digest("hex");
 const terminalSnapshot = (record: MatchRecord): TerminalMatchSnapshot | undefined => {
   const endReason = record.state.endReason;
@@ -232,7 +193,7 @@ const terminalSnapshot = (record: MatchRecord): TerminalMatchSnapshot | undefine
     config: record.state.config,
     questionBankVersion: QUESTION_BANK_VERSION,
     schemaVersion: PERSISTENCE_SCHEMA_VERSION,
-    questionIds: [...record.questionIds],
+    questionIds: record.questions.map((question) => question.id),
     startedAt: new Date(record.startedAt).toISOString(),
     finishedAt: new Date().toISOString(),
     players,
@@ -257,23 +218,16 @@ const persistTerminal = (record: MatchRecord) => {
   void pending.finally(() => pendingPersistence.delete(pending));
 };
 
-export const ensureMatch = (roomId: string, events?: MatchEvents) => {
+export const ensureMatch = (roomId: string, avoid: readonly string[] = []) => {
   const existing = matches.get(roomId);
   if (existing) {
     if (["LOBBY", "SETUP", "READY", "REMATCH"].includes(existing.state.phase)) syncSeats(existing);
-    return existing.state;
+    return publicSnapshot(existing);
   }
   const metadata = getMetadata(roomId);
   if (!metadata) return undefined;
-  const config = configFor(metadata);
-  const selectedQuestions = questionRepository.select(
-    `${roomId}:${metadata.hostSeatId}`,
-    config.roundCount,
-    config.topicIds,
-    config.includeCoding === true,
-  );
-  const questions = selectedQuestions.length === config.roundCount ? selectedQuestions : [];
-  const state: MatchPublicState = {
+  const config = metadata.config;
+  const state: MatchRecord["state"] = {
     roomId,
     source: metadata.source,
     phase: "LOBBY",
@@ -291,8 +245,6 @@ export const ensureMatch = (roomId: string, events?: MatchEvents) => {
     rematchRequests: makeRematchRequests(roomId),
     pause: null,
     ready: makeReady(roomId),
-    codingReady: makeReady(roomId),
-    codingProgress: makeCodingProgress(roomId),
     submissions: makeSubmissions(roomId),
     scores: makeScores(roomId),
     topicSummary: makeTopicSummary(),
@@ -306,9 +258,8 @@ export const ensureMatch = (roomId: string, events?: MatchEvents) => {
     matchId,
     idempotencyKey: matchId,
     startedAt: Date.now(),
-    seed: `${roomId}:${metadata.hostSeatId}`,
-    questionIds: questions.map((question) => question.id),
-    usedQuestionIds: questions.map((question) => question.id),
+    questions: selectDuel(`${roomId}:${metadata.hostSeatId}`, avoid),
+    drafts: new Map(),
     roundResponseMs: {},
     terminalPersistence: "idle",
     timer: undefined,
@@ -316,18 +267,12 @@ export const ensureMatch = (roomId: string, events?: MatchEvents) => {
     pausedAt: null,
   };
   matches.set(roomId, record);
-  if (events) emit(record, events);
-  return state;
+  return publicSnapshot(record);
 };
 
-const questionFor = (record: MatchRecord) => questionRepository.get(record.questionIds[record.state.roundIndex] ?? "");
-const questionTimerSeconds = (record: MatchRecord) => record.state.config.questionTimerSeconds;
-const hasCodingRounds = (record: MatchRecord) =>
-  record.questionIds.some((id) => questionRepository.get(id)?.type === "coding");
-const allCodingReady = (record: MatchRecord) =>
-  !hasCodingRounds(record) ||
-  (seatIds(record.state.roomId).length === 2 &&
-    seatIds(record.state.roomId).every((id) => record.state.codingReady[id]));
+const questionFor = (record: MatchRecord) => record.questions[record.state.roundIndex];
+const questionTimerMs = (record: MatchRecord, question: Question) =>
+  (question.seconds ?? record.state.config.questionTimerSeconds) * 1000;
 const startCountdown = (roomId: string, events: MatchEvents) => {
   const record = matches.get(roomId);
   if (!record) return;
@@ -336,6 +281,8 @@ const startCountdown = (roomId: string, events: MatchEvents) => {
   record.state.phase = "COUNTDOWN";
   record.state.countdownEndsAt = now + 3000;
   record.state.question = null;
+  record.state.submissions = makeSubmissions(roomId);
+  record.drafts.clear();
   record.state.revealedQuestion = null;
   record.state.revealStartedAt = null;
   record.state.revealEndsAt = null;
@@ -347,12 +294,9 @@ const startQuestion = (roomId: string, events: MatchEvents) => {
   const record = matches.get(roomId);
   const question = record && questionFor(record);
   if (!record || !question || record.state.phase !== "COUNTDOWN") return;
-  if (question.type === "coding" && !allCodingReady(record)) {
-    emit(record, events);
-    return;
-  }
   clearTimer(record);
   const now = Date.now();
+  const duration = questionTimerMs(record, question);
   record.state.phase = "QUESTION";
   record.state.countdownEndsAt = null;
   record.state.question = publicQuestion(question);
@@ -361,11 +305,9 @@ const startQuestion = (roomId: string, events: MatchEvents) => {
   record.state.revealEndsAt = null;
   record.state.revealSkips = makeRevealSkips(roomId);
   record.state.questionStartedAt = now;
-  record.state.questionEndsAt = now + questionTimerSeconds(record) * 1000;
-  record.state.submissions = makeSubmissions(roomId);
-  record.state.codingProgress = makeCodingProgress(roomId);
+  record.state.questionEndsAt = now + duration;
   emit(record, events);
-  record.timer = setTimeout(() => revealRound(roomId, events), questionTimerSeconds(record) * 1000);
+  record.timer = setTimeout(() => revealRound(roomId, events, true), duration);
 };
 
 const advanceOrFinish = (roomId: string, events: MatchEvents) => {
@@ -381,24 +323,9 @@ const advanceOrFinish = (roomId: string, events: MatchEvents) => {
     record.state.revealStartedAt = null;
     record.state.revealEndsAt = null;
     record.state.revealSkips = makeRevealSkips(roomId);
-    const scores = Object.entries(record.state.scores).map(([playerId, score]) => ({
-      playerId,
-      playerName: namesById(roomId)[playerId] ?? playerId,
-      ...score,
-    }));
-    const [left, right] = scores;
-    const exactTie = Boolean(
-      left &&
-      right &&
-      left.total === right.total &&
-      left.correct === right.correct &&
-      left.responseMs === right.responseMs,
-    );
-    record.state.winnerSeatId = exactTie
-      ? null
-      : left && right
-        ? compareScores(left, right).playerId
-        : (left?.playerId ?? null);
+    const [left, right] = Object.entries(record.state.scores);
+    record.state.winnerSeatId =
+      left && right && left[1].total !== right[1].total ? (left[1].total > right[1].total ? left[0] : right[0]) : null;
     record.state.endReason = "completed";
     closeRoomForNewGuests(roomId);
     persistTerminal(record);
@@ -412,22 +339,37 @@ const advanceOrFinish = (roomId: string, events: MatchEvents) => {
 
 const finalizeRound = (
   record: MatchRecord,
-  question: NonNullable<ReturnType<typeof questionFor>>,
-  countUnanswered: boolean,
+  question: Question,
+  timedOut: boolean,
 ) => {
   const round = record.state.roundIndex + 1;
-  const existing = record.state.history.find((entry) => entry.round === round);
-  if (existing) return existing.question;
-  if (countUnanswered) {
-    for (const submission of Object.values(record.state.submissions)) {
-      if (!submission.submitted) submission.correct = false;
+  const duration = questionTimerMs(record, question);
+  const roundTiming = record.roundResponseMs[record.state.roundIndex] ?? {};
+  for (const [seatId, submission] of Object.entries(record.state.submissions)) {
+    if (timedOut && !submission.submitted) {
+      const savedAnswer = record.drafts.get(seatId)?.answer;
+      submission.answer = savedAnswer === "" ? null : savedAnswer ?? null;
+      submission.submitted = submission.answer !== null;
+      if (submission.submitted) roundTiming[seatId] = duration;
     }
+    const correct = submission.answer !== null && gradeQuestion(question, {
+      questionId: question.id, answer: submission.answer,
+    });
+    const elapsed = roundTiming[seatId] ?? 0;
+    const score = calculateScore(correct, elapsed, duration);
+    submission.correct = correct;
+    submission.score = score;
+    const current = record.state.scores[seatId]!;
+    current.total += score.total;
+    current.correct += Number(correct);
+    current.responseMs += elapsed;
   }
+  record.roundResponseMs[record.state.roundIndex] = roundTiming;
   const revealed = revealedQuestion(question);
   record.state.history.push({ round, question: revealed, submissions: structuredClone(record.state.submissions) });
   const summary = record.state.topicSummary[question.topicId] ?? emptyTopicPerformance();
   const attempts = Object.values(record.state.submissions);
-  const attempted = countUnanswered ? attempts.length : attempts.filter((submission) => submission.submitted).length;
+  const attempted = attempts.length;
   const correct = attempts.filter((submission) => submission.correct === true).length;
   const score = attempts.reduce((total, submission) => total + (submission.score?.total ?? 0), 0);
   const responseMs = Object.values(record.roundResponseMs[record.state.roundIndex] ?? {}).reduce(
@@ -446,12 +388,11 @@ const finalizeRound = (
   return revealed;
 };
 
-const revealRound = (roomId: string, events: MatchEvents) => {
+const revealRound = (roomId: string, events: MatchEvents, timedOut = false) => {
   const record = matches.get(roomId);
   const question = record && questionFor(record);
-  if (!record || !question || (record.state.phase !== "QUESTION" && record.state.phase !== "PAUSED")) return;
+  if (!record || !question || record.state.phase !== "QUESTION") return;
   clearTimer(record);
-  const timedOut = record.state.questionEndsAt !== null && record.state.questionEndsAt <= Date.now();
   const revealed = finalizeRound(record, question, timedOut);
   record.state.phase = "REVEAL";
   record.state.question = null;
@@ -487,36 +428,6 @@ export const skipReveal = (roomId: string, seatId: string, events: MatchEvents) 
   return { ok: true as const };
 };
 
-export const configureMatch = (roomId: string, seatId: string, config: MatchConfig, events: MatchEvents) => {
-  const record = matches.get(roomId) ?? (ensureMatch(roomId) && matches.get(roomId));
-  const metadata = getMetadata(roomId);
-  if (!record || !metadata || metadata.hostSeatId !== seatId)
-    return { ok: false as const, error: "Only the host can change match settings." };
-  if (record.state.phase === "REMATCH")
-    return { ok: false as const, error: "Rematch settings are locked to the fresh question pool." };
-  if (!(record.state.phase === "LOBBY" || record.state.phase === "SETUP"))
-    return { ok: false as const, error: "Settings can only change before a round begins." };
-  if (!config.topicIds.length || !config.roundCount) return { ok: false as const, error: "Choose at least one topic." };
-  const questions = questionRepository.select(
-    `${record.seed}:${JSON.stringify(config)}`,
-    config.roundCount,
-    config.topicIds,
-    config.includeCoding === true,
-  );
-  if (questions.length !== config.roundCount)
-    return { ok: false as const, error: "There are not enough reviewed questions for that topic selection." };
-  record.state.config = config;
-  record.state.phase = "SETUP";
-  record.questionIds = questions.map((question) => question.id);
-  record.usedQuestionIds = questions.map((question) => question.id);
-  record.state.totalRounds = config.roundCount;
-  record.state.ready = makeReady(roomId);
-  record.state.codingReady = makeReady(roomId);
-  record.state.codingProgress = makeCodingProgress(roomId);
-  emit(record, events);
-  return { ok: true as const, state: record.state };
-};
-
 export const toggleReady = (roomId: string, seatId: string, events: MatchEvents) => {
   const record = matches.get(roomId) ?? (ensureMatch(roomId) && matches.get(roomId));
   if (!record) return { ok: false as const, error: "Match not found." };
@@ -527,13 +438,16 @@ export const toggleReady = (roomId: string, seatId: string, events: MatchEvents)
     record.state.phase === "REMATCH"
   ))
     return { ok: false as const, error: "Ready status is locked right now." };
-  if (getSeats(roomId).length !== 2) return { ok: false as const, error: "Waiting for a second guest." };
-  if (record.questionIds.length !== record.state.config.roundCount)
+  const seats = getSeats(roomId);
+  if (seats.length !== 2 || seats.some((seat) => !seat.connected))
+    return { ok: false as const, error: "Waiting for both guests to connect." };
+  if (record.questions.length !== record.state.config.roundCount)
     return { ok: false as const, error: "There are not enough reviewed questions for this match." };
   if (!seatIds(roomId).includes(seatId)) return { ok: false as const, error: "You are not seated in this match." };
   record.state.ready[seatId] = !record.state.ready[seatId];
   record.state.phase = "READY";
-  if (seatIds(roomId).every((id) => record.state.ready[id]) && allCodingReady(record)) {
+  const started = seats.every(({ seatId }) => record.state.ready[seatId]);
+  if (started) {
     record.state.roundIndex = 0;
     record.state.history = [];
     record.state.scores = makeScores(roomId);
@@ -543,138 +457,57 @@ export const toggleReady = (roomId: string, seatId: string, events: MatchEvents)
     record.terminalPersistence = "idle";
     record.state.winnerSeatId = null;
     record.state.endReason = null;
-    record.state.codingProgress = makeCodingProgress(roomId);
     startCountdown(roomId, events);
   } else emit(record, events);
-  return { ok: true as const, state: record.state };
+  return { ok: true as const, started };
 };
 
-export const markCodingReady = (roomId: string, seatId: string, events: MatchEvents) => {
-  const record = matches.get(roomId) ?? (ensureMatch(roomId) && matches.get(roomId));
-  if (!record || !hasCodingRounds(record)) return { ok: false as const, error: "This match has no coding rounds." };
-  if (!seatIds(roomId).includes(seatId)) return { ok: false as const, error: "You are not seated in this match." };
-  if (!["LOBBY", "SETUP", "READY"].includes(record.state.phase))
-    return { ok: false as const, error: "Coding readiness must be reported before the match starts." };
-  record.state.codingReady[seatId] = true;
-  if (seatIds(roomId).every((id) => record.state.ready[id]) && allCodingReady(record)) startCountdown(roomId, events);
-  else emit(record, events);
-  return { ok: true as const, state: record.state };
-};
-
-export const submitCodingProgress = (
-  roomId: string,
-  seatId: string,
-  status: CodingProgressUpdate,
-  events: MatchEvents,
-) => {
-  const record = matches.get(roomId);
-  const question = record && questionFor(record);
-  if (!record || !question || question.type !== "coding" || record.state.phase !== "QUESTION")
-    return { ok: false as const, error: "Coding progress is not accepted right now." };
-  if (!seatIds(roomId).includes(seatId)) return { ok: false as const, error: "You are not seated in this match." };
-  const progress = record.state.codingProgress[seatId];
-  if (!progress || progress.status === "complete") return { ok: false as const, error: "Coding is already complete." };
-  progress.status = status;
-  emit(record, events);
-  return { ok: true as const };
-};
-
-export const submitCodingResult = (roomId: string, seatId: string, result: CodingRunResult, events: MatchEvents) => {
-  const record = matches.get(roomId);
-  const question = record && questionFor(record);
-  if (!record || !question || question.type !== "coding" || record.state.phase !== "QUESTION")
-    return { ok: false as const, error: "Coding results are not accepted right now." };
-  if (!seatIds(roomId).includes(seatId)) return { ok: false as const, error: "You are not seated in this match." };
-  const parsed = CodingRunResultSchema.safeParse(result);
-  if (!parsed.success) return { ok: false as const, error: "That coding result is invalid." };
-  if (record.state.questionEndsAt !== null && record.state.questionEndsAt <= Date.now()) {
-    revealRound(roomId, events);
-    return { ok: false as const, error: "Question time has expired." };
-  }
-  if (parsed.data.questionId !== question.id)
-    return { ok: false as const, error: "That coding question is no longer active." };
-  if (parsed.data.outcome !== "success")
-    return { ok: false as const, error: "That browser run did not complete. Retry the coding run." };
-  const progress = record.state.codingProgress[seatId];
-  const submission = record.state.submissions[seatId];
-  if (!progress || !submission || progress.status === "complete" || submission.submitted)
-    return { ok: false as const, error: "Your coding result is already locked." };
-  if (!parsed.data.passed) {
-    progress.status = "failed";
-    progress.completedAt = null;
-    progress.passed = false;
-    progress.tests = structuredClone(parsed.data.tests);
-    progress.outcome = parsed.data.outcome;
-    emit(record, events);
-    return { ok: true as const, retryable: true as const };
-  }
-  const elapsedMs = Math.max(0, Date.now() - (record.state.questionStartedAt ?? Date.now()));
-  const score = calculateScore(parsed.data.passed, elapsedMs, questionTimerSeconds(record) * 1000);
-  progress.status = "complete";
-  progress.completedAt = Date.now();
-  progress.passed = parsed.data.passed;
-  progress.tests = parsed.data.tests;
-  progress.outcome = parsed.data.outcome;
-  submission.submitted = true;
-  submission.correct = parsed.data.passed;
-  submission.score = score;
-  submission.answer = {
-    type: "coding",
-    passed: parsed.data.passed,
-    outcome: parsed.data.outcome,
-    tests: structuredClone(parsed.data.tests),
-  };
-  const current = record.state.scores[seatId] ?? { total: 0, correct: 0, responseMs: 0 };
-  record.state.scores[seatId] = {
-    total: current.total + score.total,
-    correct: current.correct + (parsed.data.passed ? 1 : 0),
-    responseMs: current.responseMs + elapsedMs,
-  };
-  const roundTiming = record.roundResponseMs[record.state.roundIndex] ?? {};
-  roundTiming[seatId] = elapsedMs;
-  record.roundResponseMs[record.state.roundIndex] = roundTiming;
-  emit(record, events);
-  if (allSubmitted(record)) revealRound(roomId, events);
-  return { ok: true as const, score };
-};
-
-export const submitAnswer = (roomId: string, seatId: string, attempt: QuestionAttempt, events: MatchEvents) => {
+const answerContext = (roomId: string, seatId: string, questionId: string, events: MatchEvents) => {
   const record = matches.get(roomId);
   const question = record && questionFor(record);
   if (!record || !question || record.state.phase !== "QUESTION")
     return { ok: false as const, error: "Answers are not being accepted right now." };
   const submission = record.state.submissions[seatId];
   if (!submission) return { ok: false as const, error: "You are not seated in this match." };
-  if (question.type === "coding")
-    return { ok: false as const, error: "Use the browser coding runner for this question." };
   if (record.state.questionEndsAt !== null && record.state.questionEndsAt <= Date.now()) {
-    revealRound(roomId, events);
+    revealRound(roomId, events, true);
     return { ok: false as const, error: "Question time has expired." };
   }
+  if (questionId !== question.id) return { ok: false as const, error: "That question is no longer active." };
   if (submission.submitted) return { ok: false as const, error: "Your answer is already locked for this question." };
+  return { ok: true as const, record, question, submission };
+};
+
+export const saveDraft = (
+  roomId: string, seatId: string, update: QuestionAttempt & { revision: number }, events: MatchEvents,
+) => {
+  const context = answerContext(roomId, seatId, update.questionId, events);
+  if (!context.ok) return context;
+  const { record, question } = context;
+  if (update.revision <= (record.drafts.get(seatId)?.revision ?? 0)) return { ok: true as const };
+  const answer = isValidDraft(question, update.answer) ? structuredClone(update.answer) : "";
+  record.drafts.set(seatId, { answer, revision: update.revision });
+  emit(record, events, seatId);
+  return { ok: true as const };
+};
+
+export const submitAnswer = (roomId: string, seatId: string, attempt: QuestionAttempt, events: MatchEvents) => {
+  const context = answerContext(roomId, seatId, attempt.questionId, events);
+  if (!context.ok) return context;
+  const { record, question, submission } = context;
   const parsed = QuestionAttemptSchema.safeParse(attempt);
-  if (!parsed.success || parsed.data.questionId !== question.id)
-    return { ok: false as const, error: "That question is no longer active." };
-  // Grading happens only here, on the server, against the private repository record.
-  const correct = gradeQuestion(question, parsed.data);
+  if (!parsed.success || !isValidDraft(question, parsed.data.answer))
+    return { ok: false as const, error: "Enter an answer in the required format before locking it." };
   const elapsedMs = Math.max(0, Date.now() - (record.state.questionStartedAt ?? Date.now()));
-  const score = calculateScore(correct, elapsedMs, record.state.config.questionTimerSeconds * 1000);
   submission.submitted = true;
-  submission.correct = correct;
-  submission.score = score;
   submission.answer = structuredClone(parsed.data.answer);
-  const current = record.state.scores[seatId] ?? { total: 0, correct: 0, responseMs: 0 };
-  record.state.scores[seatId] = {
-    total: current.total + score.total,
-    correct: current.correct + (correct ? 1 : 0),
-    responseMs: current.responseMs + elapsedMs,
-  };
+  record.drafts.set(seatId, { answer: parsed.data.answer, revision: record.drafts.get(seatId)?.revision ?? 1 });
   const roundTiming = record.roundResponseMs[record.state.roundIndex] ?? {};
   roundTiming[seatId] = elapsedMs;
   record.roundResponseMs[record.state.roundIndex] = roundTiming;
-  emit(record, events);
   if (allSubmitted(record)) revealRound(roomId, events);
-  return { ok: true as const, correct, score };
+  else emit(record, events);
+  return { ok: true as const };
 };
 
 export const requestRematch = (roomId: string, seatId: string, events: MatchEvents) => {
@@ -685,25 +518,24 @@ export const requestRematch = (roomId: string, seatId: string, events: MatchEven
     return { ok: false as const, error: "Both guest seats are required for a rematch." };
   if (record.state.rematchRequests[seatId]) {
     emit(record, events);
-    return { ok: true as const, state: record.state };
+    return { ok: true as const };
   }
   record.state.rematchRequests[seatId] = true;
   const seats = seatIds(roomId);
   if (!seats.every((id) => record.state.rematchRequests[id])) {
     emit(record, events);
-    return { ok: true as const, state: record.state };
+    return { ok: true as const };
   }
 
-  const previousQuestionIds = record.usedQuestionIds;
-  record.seed = randomUUID();
-  const questions = selectFreshQuestions(record.seed, record.state.config, previousQuestionIds);
+  const previousQuestionIds = record.questions.map((question) => question.id);
+  const questions = selectDuel(randomUUID(), previousQuestionIds);
   if (questions.length !== record.state.config.roundCount) {
     record.state.rematchRequests = makeRematchRequests(roomId);
     emit(record, events);
     return { ok: false as const, error: "There are not enough reviewed questions for a rematch." };
   }
-  record.usedQuestionIds = [...new Set([...record.usedQuestionIds, ...questions.map((question) => question.id)])];
-  record.questionIds = questions.map((question) => question.id);
+  record.questions = questions;
+  record.drafts.clear();
   record.state.phase = "REMATCH";
   record.matchId = randomUUID();
   record.idempotencyKey = record.matchId;
@@ -714,8 +546,6 @@ export const requestRematch = (roomId: string, seatId: string, events: MatchEven
   record.state.totalRounds = record.state.config.roundCount;
   record.state.ready = makeReady(roomId);
   record.state.rematchRequests = makeRematchRequests(roomId);
-  record.state.codingReady = makeReady(roomId);
-  record.state.codingProgress = makeCodingProgress(roomId);
   record.state.submissions = makeSubmissions(roomId);
   record.state.scores = makeScores(roomId);
   record.state.question = null;
@@ -728,7 +558,7 @@ export const requestRematch = (roomId: string, seatId: string, events: MatchEven
   record.state.endReason = null;
   record.state.history = [];
   emit(record, events);
-  return { ok: true as const, state: record.state };
+  return { ok: true as const };
 };
 
 export const leaveMatch = (
@@ -739,10 +569,12 @@ export const leaveMatch = (
 ) => {
   const record = matches.get(roomId);
   if (!record) return;
+  if (record.state.phase === "QUESTION" && (record.state.questionEndsAt ?? Infinity) <= Date.now())
+    revealRound(roomId, events, true);
   clearTimer(record);
   const phase = record.state.phase === "PAUSED" ? record.pausedFrom : record.state.phase;
-  const question = phase === "QUESTION" ? questionFor(record) : undefined;
-  if (question) finalizeRound(record, question, false);
+  if (phase === "QUESTION") record.state.submissions = makeSubmissions(roomId);
+  record.drafts.clear();
   const winner = reason === "abandoned" ? null : (seatIds(roomId).find((id) => id !== leavingSeatId) ?? null);
   record.state.phase = reason === "forfeit" ? "FORFEIT" : reason === "expired" ? "EXPIRED" : "ABANDONED";
   record.state.winnerSeatId = winner;
@@ -770,23 +602,34 @@ export const leaveMatch = (
 
 export const pauseForDisconnect = (roomId: string, seatId: string, events: MatchEvents) => {
   const record = matches.get(roomId);
-  const seatName = getSeats(roomId).find((seat) => seat.seatId === seatId)?.name;
+  const seat = getSeats(roomId).find((seat) => seat.seatId === seatId);
+  if (!record || !seat) return false;
+  if (record.state.phase === "QUESTION" && (record.state.questionEndsAt ?? Infinity) <= Date.now())
+    revealRound(roomId, events, true);
   const phase = record?.state.phase;
-  if (!record || !seatName || (phase !== "COUNTDOWN" && phase !== "QUESTION" && phase !== "REVEAL")) return false;
+  if (phase !== "COUNTDOWN" && phase !== "QUESTION" && phase !== "REVEAL") return false;
   clearTimer(record);
   record.pausedFrom = phase;
   record.pausedAt = Date.now();
   record.state.phase = "PAUSED";
-  record.state.pause = { seatName, expiresAt: Date.now() + PAUSE_SECONDS * 1000 };
+  record.state.pause = { seatName: seat.name, expiresAt: seat.reconnectExpiresAt ?? Date.now() + PAUSE_SECONDS * 1000 };
   emit(record, events);
-  events.message(`${seatName} disconnected. Both guests are paused for ${PAUSE_SECONDS} seconds.`);
+  events.message(`${seat.name} disconnected. Both guests are paused for ${PAUSE_SECONDS} seconds.`);
   return true;
 };
 
 export const resumeAfterReconnect = (roomId: string, events: MatchEvents) => {
   const record = matches.get(roomId);
   if (!record || record.state.phase !== "PAUSED" || !record.pausedFrom || record.pausedAt === null) return false;
-  if (!getSeats(roomId).length || getSeats(roomId).some((seat) => !seat.connected)) return false;
+  const missingSeat = getSeats(roomId).find((seat) => !seat.connected);
+  if (missingSeat) {
+    record.state.pause = {
+      seatName: missingSeat.name,
+      expiresAt: missingSeat.reconnectExpiresAt ?? record.state.pause!.expiresAt,
+    };
+    emit(record, events);
+    return false;
+  }
   const pausedMs = Math.max(0, Date.now() - record.pausedAt);
   if (record.state.questionStartedAt !== null) record.state.questionStartedAt += pausedMs;
   if (record.state.questionEndsAt !== null) record.state.questionEndsAt += pausedMs;
@@ -808,7 +651,7 @@ export const resumeAfterReconnect = (roomId: string, events: MatchEvents) => {
     record.state.phase === "COUNTDOWN"
       ? () => startQuestion(roomId, events)
       : record.state.phase === "QUESTION"
-        ? () => revealRound(roomId, events)
+        ? () => revealRound(roomId, events, true)
         : () => advanceOrFinish(roomId, events);
   record.timer = setTimeout(action, Math.max(0, remaining));
   emit(record, events);
@@ -816,9 +659,9 @@ export const resumeAfterReconnect = (roomId: string, events: MatchEvents) => {
   return true;
 };
 
-export const getMatchState = (roomId: string) => {
+export const getMatchState = (roomId: string, seatId?: string) => {
   const record = matches.get(roomId);
-  return record ? publicSnapshot(record.state) : undefined;
+  return record ? publicSnapshot(record, seatId) : undefined;
 };
 export const clearMatch = (roomId: string) => {
   const record = matches.get(roomId);
