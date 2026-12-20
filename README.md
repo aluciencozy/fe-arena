@@ -2,6 +2,10 @@
 
 FE Arena is an unofficial UCF Computer Science Foundation Exam study tool. It is an original study experience, not an official UCF product and not affiliated with or endorsed by UCF. It does not reproduce exam questions or answer keys.
 
+![FE Arena study room with solo practice, public matchmaking, and controls to create or join a private room](docs/screenshots/fe-arena.png)
+
+*Practice on your own, join the public queue, or invite a friend with a room code.*
+
 ## MVP
 
 - Private host-configured two-seat rooms with a stable guest seat and refresh recovery.
