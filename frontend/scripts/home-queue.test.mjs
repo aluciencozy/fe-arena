@@ -107,6 +107,19 @@ const sendSeat = (page) => send(page, "queue:seat", {
   roomId: "WARMUP", seatId: "queue-seat", reconnectToken: "queue-reconnect",
 });
 
+test("failed readiness carries the warmup token through a page reload and requeue", testTimeout, async (t) => {
+  const page = await openHome(t);
+  await enterQueue(page);
+  await waiting(page, "original");
+  await sendSeat(page);
+  await expect(page.getByRole("button", { name: "Leave room" })).toBeVisible(wait);
+  await send(page, "room:reconnect-failed", { message: "Pair cancelled" });
+  await expect(page.getByText("Pair cancelled")).toBeVisible(wait);
+  await page.goto(origin);
+  await enterQueue(page);
+  expect((await watch(page, "queue:join"))[0].payload).toEqual({ username: "QueueGuest", queueToken: "original" });
+});
+
 test("home groups guest actions in view with one validation message after interaction", testTimeout, async (t) => {
   const page = await openHome(t, { fillName: false });
   await expect(page.getByRole("heading", { name: "Foundation Exam practice" })).toBeVisible(wait);

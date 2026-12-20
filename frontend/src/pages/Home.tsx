@@ -7,7 +7,7 @@ import { QueueWarmup } from "@/components/QueueWarmup";
 import { isPrivateCreateResponseForActiveRequest, privateRequestId } from "@/lib/private-create";
 import { connectSocket, socket, socketUrl } from "@/lib/socket";
 import { socketConnectionErrorMessage, socketDisconnectedMessage } from "@/lib/socket-errors";
-import { useGameStore } from "@/store/gameStore";
+import { queueTokenKey, requeueKey, useGameStore } from "@/store/gameStore";
 import {
   DEFAULT_QUESTION_TIMER_SECONDS,
   DEFAULT_ROUND_COUNT,
@@ -125,6 +125,8 @@ export default function Home() {
         socket.emit("room:leave");
         return;
       }
+      const token = queueAdmission.current.queueToken;
+      if (token) sessionStorage.setItem(queueTokenKey(payload.roomId), token);
       queueAdmission.current = null;
       useGameStore.getState().setSession(payload.seatId, payload.reconnectToken, payload.roomId);
       navigate(`/room/${payload.roomId}`);
@@ -261,7 +263,10 @@ export default function Home() {
   };
   const joinQueue = () => {
     if (queueAdmission.current || !saveGuest()) return;
-    const admission = { username: name.trim() };
+    const username = name.trim();
+    const queueToken = sessionStorage.getItem(requeueKey(username));
+    sessionStorage.removeItem(requeueKey(username));
+    const admission = queueToken ? { username, queueToken } : { username };
     queueAdmission.current = admission;
     setInQueue(true);
     if (socket.connected) socket.emit("queue:join", admission);

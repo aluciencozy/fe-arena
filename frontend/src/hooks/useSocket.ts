@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { connectSocket, scheduleSocketDisconnect, socket } from "@/lib/socket";
-import { clearStoredToken, storedTokenForRoom, useGameStore } from "@/store/gameStore";
+import { clearStoredToken, queueTokenKey, requeueKey, storedTokenForRoom, useGameStore } from "@/store/gameStore";
 import type { ChatMessage, MatchPublicState, QuestionAttempt, RoomState, SavedDraft } from "@/types";
 
 export const useArenaSocket = (roomId: string, playerName: string) => {
@@ -46,6 +46,8 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
     };
     const onMatch = (state: MatchPublicState) => {
       if (!seated || state.roomId !== roomId) return;
+      if (state.phase === "COUNTDOWN" || state.phase === "QUESTION")
+        sessionStorage.removeItem(queueTokenKey(roomId));
       setMatch(state);
       setConnection("connected");
     };
@@ -55,6 +57,8 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
     const onReconnectFailed = (payload?: { message?: string }) => {
       seated = false;
       expired = true;
+      const queueToken = sessionStorage.getItem(queueTokenKey(roomId));
+      if (queueToken) sessionStorage.setItem(requeueKey(playerName), queueToken);
       clearStoredToken(roomId);
       clearSession();
       setErrorNotice(payload?.message ?? "The guest seat expired. The match ended safely.");

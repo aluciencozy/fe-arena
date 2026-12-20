@@ -4,6 +4,8 @@ import type { MatchPublicState, RoomState } from "@/types";
 const NAME_KEY = "fe-arena-guest-name";
 const TOKEN_KEY = "fe-arena-seat-token";
 const DRAFT_REVISION_KEY = "fe-arena-draft-revision";
+export const queueTokenKey = (roomId: string) => `fe-arena-queue:${roomId}`;
+export const requeueKey = (name: string) => `fe-arena-requeue:${name}`;
 const DEFAULT_NAME = "";
 const readName = () =>
   typeof window === "undefined" ? DEFAULT_NAME : (window.localStorage.getItem(NAME_KEY) ?? DEFAULT_NAME);
@@ -25,7 +27,7 @@ const tokenFor = (roomId: string) =>
 export const storedTokenForRoom = tokenFor;
 
 export const nextDraftRevision = (roomId: string, savedRevision: number) => {
-  // A cleared server draft has no visible revision. Keep the last sent revision across refreshes.
+  // Keep the last sent revision across refreshes even when the server snapshot has no draft.
   const key = `${DRAFT_REVISION_KEY}:${roomId}`;
   const previousRevision = Number(window.sessionStorage.getItem(key));
   const revision = Math.max(savedRevision, Number.isSafeInteger(previousRevision) ? previousRevision : 0) + 1;
@@ -57,5 +59,6 @@ export const clearStoredToken = (roomId: string) => {
   if (typeof window !== "undefined") {
     window.sessionStorage.removeItem(`${TOKEN_KEY}:${roomId}`);
     window.sessionStorage.removeItem(`${DRAFT_REVISION_KEY}:${roomId}`);
+    window.sessionStorage.removeItem(queueTokenKey(roomId));
   }
 };
