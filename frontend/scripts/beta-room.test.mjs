@@ -84,6 +84,18 @@ const admit = async (page, state) => {
   await send(page, "match:state", state);
 };
 
+test("refresh retries the same seat while the previous connection closes", testTimeout, async (t) => {
+  const page = await openRoom(t, { name: "One" });
+  await admit(page, snapshot());
+  await page.evaluate(() => window.roomHarness.reconnect());
+  await send(page, "room:reconnect-failed", { message: "That guest seat is connected elsewhere." });
+  const request = { event: "room:reconnect", payload: { roomId, reconnectToken: "same-seat-token" } };
+  await expect.poll(async () => (await page.evaluate(requestLog)).filter(x => x.event === request.event), timeout)
+    .toEqual([request, request]);
+  await admit(page, snapshot());
+  await expect(page.getByRole("button", { name: "Lock in" })).toBeVisible(timeout);
+});
+
 test("a fresh phone guest can join through the invite link and copy it", testTimeout, async (t) => {
   const page = await openRoom(t);
   await page.getByRole("textbox", { name: "Guest name" }).fill("One", timeout);

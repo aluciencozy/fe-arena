@@ -18,6 +18,8 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
     let seated = false;
     let expired = false;
     let active = true;
+    let retries = 0;
+    let retryTimer: number | undefined;
     const addMessage = (incoming: Omit<ChatMessage, "id">) =>
       setMessages((current) => [...current, { ...incoming, id: `${incoming.sentAt}-${Math.random()}` }].slice(-80));
     const join = () => {
@@ -30,11 +32,14 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
     };
     const onConnect = () => join();
     const onDisconnect = () => {
+      window.clearTimeout(retryTimer);
       seated = false;
       setConnection((current) => (current === "expired" ? current : "disconnected"));
     };
     const onSession = (payload: { roomId: string; seatId: string; reconnectToken: string }) => {
       if (payload.roomId === roomId) {
+        window.clearTimeout(retryTimer);
+        retries = 0;
         seated = true;
         setSession(payload.seatId, payload.reconnectToken, roomId);
         setSessionVersion((version) => version + 1);
@@ -56,6 +61,14 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
       setErrorNotice(typeof payload === "string" ? payload : (payload.message ?? "Something went wrong."));
     const onReconnectFailed = (payload?: { message?: string }) => {
       seated = false;
+      // On refresh the new socket can reach the server before the old one closes.
+      if (payload?.message === "That guest seat is connected elsewhere." && retries < 10 && storedTokenForRoom(roomId)) {
+        window.clearTimeout(retryTimer);
+        retryTimer = window.setTimeout(() => {
+          if (active && socket.connected && !seated) join();
+        }, Math.min(500 * ++retries, 2000));
+        return;
+      }
       expired = true;
       const queueToken = sessionStorage.getItem(queueTokenKey(roomId));
       if (queueToken) sessionStorage.setItem(requeueKey(playerName), queueToken);
@@ -80,6 +93,7 @@ export const useArenaSocket = (roomId: string, playerName: string) => {
     }
     return () => {
       active = false;
+      window.clearTimeout(retryTimer);
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
       socket.off("room:session", onSession);

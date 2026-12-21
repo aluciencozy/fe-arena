@@ -36,6 +36,7 @@ test("a mobile guest sees a worked reveal and retries the same missed question a
   if (!(await one.isChecked())) await page.keyboard.press("ArrowLeft");
   await expect(one).toBeChecked(wait);
   const start = page.getByRole("button", { name: "Start practice" });
+  await expect(start).toBeEnabled(wait);
   await page.keyboard.press("Tab");
   await expect(start).toBeFocused(wait);
   await page.keyboard.press("Enter");
