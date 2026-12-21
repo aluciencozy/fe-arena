@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { BookOpen, Clock3, Code2 } from "lucide-react";
+import { ArrowUpRight, BookOpen, Clock3, Code2, DoorOpen, Swords, Users } from "lucide-react";
+import { readSoloRetryIds } from "@/lib/solo-retry";
 import AuthPanel from "@/components/AuthPanel";
-import { AppSettings } from "@/components/AppSettings";
 import { QueueWarmup } from "@/components/QueueWarmup";
 import { isPrivateCreateResponseForActiveRequest, privateRequestId } from "@/lib/private-create";
 import { connectSocket, socket, socketUrl } from "@/lib/socket";
@@ -41,6 +41,8 @@ export default function Home() {
   const playerName = useGameStore((state) => state.playerName);
   const setPlayerName = useGameStore((state) => state.setPlayerName);
   const [name, setName] = useState(playerName);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [missed] = useState(() => readSoloRetryIds().length);
   const [roomCode, setRoomCode] = useState("");
   const [inQueue, setInQueue] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
@@ -222,6 +224,7 @@ export default function Home() {
   const saveGuest = () => {
     if (!validName) {
       setNotice({ kind: "error", text: "Choose a guest name first." });
+      nameInput.current?.focus();
       return false;
     }
     setPlayerName(name);
@@ -292,7 +295,7 @@ export default function Home() {
     return (
       <Shell>
         <main className="mx-auto flex max-w-xl flex-col items-center px-5 py-12 text-center sm:py-20">
-          <p className="eyebrow">public study queue</p>
+          <Swords aria-hidden className="queue-swords text-gold" size={36} />
           <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">Finding a study partner</h1>
           {notice && (
             <p className="mt-5 max-w-xl text-sm text-red-300" role="alert">
@@ -332,47 +335,56 @@ export default function Home() {
 
   return (
     <Shell>
-      <main className="mx-auto max-w-4xl px-5 py-7 sm:px-8 sm:py-12">
-        <h1 className="text-xl font-semibold leading-tight sm:text-3xl">Foundation Exam practice</h1>
-        <div className="mt-6 grid gap-4 sm:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
-          <section className="panel p-3 sm:p-6">
+      <main className="lobby mx-auto max-w-5xl px-4 sm:px-8">
+        <div className="skyline">
+          <h1>Foundation Exam <span>practice</span></h1>
+        </div>
+        <div className="duel-actions">
+          <section>
             <label className="block text-sm text-muted" htmlFor="name">Guest name</label>
             <input
               id="name"
+              name="nickname"
+              spellCheck={false}
+              ref={nameInput}
               className="field mt-2"
+              placeholder="Your name"
               maxLength={24}
               autoComplete="nickname"
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
-            <div className="mt-4 flex flex-wrap gap-2">
+            <div className="mt-3 flex flex-wrap gap-2 sm:mt-4">
               <button
                 className="button button-primary"
                 onClick={joinQueue}
                 disabled={busy}
               >
-                public queue
+                <Swords size={17} aria-hidden /> Public queue
               </button>
               <button className="button button-ghost" disabled={busy} onClick={createPrivate}>
-                {busy ? "creating private room…" : "create private room"}
+                <Users size={17} aria-hidden /> {busy ? "Creating private room…" : "Create private room"}
               </button>
               {privateRequestState === "timed-out" && (
                 <button className="button button-ghost" onClick={retryPrivateCreate}>Retry room creation</button>
               )}
             </div>
           </section>
-          <form className="panel p-3 sm:p-6" onSubmit={joinPrivate}>
+          <form onSubmit={joinPrivate}>
             <label className="block text-sm text-muted" htmlFor="code">Room code</label>
             <input
               id="code"
+              name="room-code"
+              spellCheck={false}
+              autoComplete="off"
               className="field mt-2 font-mono uppercase tracking-widest"
               maxLength={6}
               value={roomCode}
               onChange={(event) => setRoomCode(normalizeCode(event.target.value))}
               placeholder="ABC123"
             />
-            <button className="button button-ghost mt-4" disabled={busy}>
-              join private room
+            <button className="button button-ghost mt-3 w-full sm:mt-4" disabled={busy}>
+              <DoorOpen size={17} aria-hidden /> Join private room
             </button>
           </form>
         </div>
@@ -385,15 +397,17 @@ export default function Home() {
             Connecting to the study server. The server may take a minute to wake up.
           </p>
         ) : null}
-        <nav className="mt-5 flex flex-wrap gap-2" aria-label="Solo study">
-          <Link to="/solo" className="button button-ghost">
-            <BookOpen size={16} /> solo practice
+        <nav className="study-links" aria-label="Solo study">
+          <Link to="/solo" aria-label="Solo practice">
+            <BookOpen size={19} /> Solo practice
+            {missed > 0 && <span className="text-xs text-gold">{missed} missed</span>}
+            <ArrowUpRight className="ml-auto" size={16} />
           </Link>
-          <Link to="/practice/c" className="button button-ghost">
-            <Code2 size={16} /> C sandbox
+          <Link to="/practice/c">
+            <Code2 size={19} /> C sandbox <ArrowUpRight className="ml-auto" size={16} />
           </Link>
         </nav>
-        <footer className="mt-8 border-t border-line pt-4 text-xs text-muted">
+        <footer className="py-6 text-xs text-muted">
           Not affiliated with or endorsed by UCF.
         </footer>
       </main>
@@ -403,14 +417,13 @@ export default function Home() {
 
 const Shell = ({ children }: { children: React.ReactNode }) => (
   <div className="min-h-screen bg-ink text-cream">
-    <header className="mx-auto flex max-w-7xl items-center justify-between border-b border-line px-5 py-5 sm:px-8">
-      <Link to="/" className="flex items-center gap-3">
-        <span className="grid size-8 place-items-center rounded bg-gold font-black text-ink">FE</span>
-        <span className="font-mono text-sm font-bold tracking-[.18em]">ARENA</span>
+    <header className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3 sm:px-8 sm:py-6">
+      <Link to="/" className="flex items-center gap-2 text-lg font-bold tracking-tight">
+        <img src="/favicon.svg" width="32" height="32" alt="" />
+        FE Arena
       </Link>
       <div className="flex items-center gap-5">
         <AuthPanel />
-        <AppSettings />
       </div>
     </header>
     {children}

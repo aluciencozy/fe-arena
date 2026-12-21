@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { readSoloRetryIds, saveSoloRetryIds } from "@/lib/solo-retry";
 import { DeadlineTimer } from "@/components/DeadlineTimer";
 import { QuestionPrompt } from "@/components/QuestionPrompt";
 import type { MatchPublicState, PublicAnswer, RevealedQuestion, SubmissionPublic } from "@/types";
@@ -14,11 +16,11 @@ export function RoomReveal({ match, seatId, selfName, opponentName, onSkip }: Re
   const question = match.revealedQuestion;
 
   return (
-    <section className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <section className="stage-enter space-y-4">
+      <div className="sticky top-16 z-10 flex flex-wrap items-center justify-between gap-3 bg-ink py-2">
         <div>
           <p className="eyebrow">Question {match.roundIndex + 1} / {match.totalRounds}</p>
-          <h1 className="mt-2 text-2xl font-semibold">Review the solution</h1>
+          <h1 className="mt-1 text-lg font-semibold">Review the solution</h1>
         </div>
         <DeadlineTimer deadline={match.revealEndsAt} />
       </div>
@@ -43,11 +45,21 @@ export function RoomResults({
   match, seatId, selfName, opponentName, onRematch, onHome,
 }: ReviewProps & { onRematch: () => void; onHome: () => void }) {
   const rematchRequested = Boolean(match.rematchRequests[seatId]);
+  const [saved, setSaved] = useState(false);
+  const missed = match.history.filter((round) => !round.submissions[seatId]?.correct).map((round) => round.question.id);
+  const [saveError, setSaveError] = useState(false);
+  const saveMissed = () => {
+    saveSoloRetryIds([...new Set([...readSoloRetryIds(), ...missed])]);
+    const stored = readSoloRetryIds();
+    const success = missed.every((id) => stored.includes(id));
+    setSaved(success);
+    setSaveError(!success);
+  };
   const winner = match.winnerSeatId;
   const outcome = winner ? (winner === seatId ? "You win" : "Opponent wins") : match.endReason === "completed" ? "Draw" : "Match ended";
 
   return (
-    <section className="space-y-5">
+    <section className="stage-enter space-y-5">
       <div>
         <p className="eyebrow">Match results</p>
         <h1 className="mt-2 text-4xl font-semibold">{outcome}</h1>
@@ -68,7 +80,13 @@ export function RoomResults({
         <button className="button button-primary" onClick={onRematch} disabled={rematchRequested}>
           {rematchRequested ? "Rematch requested" : "Rematch"}
         </button>
+        {missed.length > 0 && (
+          <button className="button button-ghost" onClick={saveMissed} disabled={saved}>
+            {saved ? "Saved for solo practice" : `Save ${missed.length} missed for solo`}
+          </button>
+        )}
         <button className="button button-ghost" onClick={onHome}>Leave room</button>
+        {saveError && <p role="alert">Enable browser storage to save missed questions.</p>}
         {rematchRequested && <p className="w-full text-sm text-muted">Waiting for your opponent to accept.</p>}
       </div>
       {match.history.length > 0 && (

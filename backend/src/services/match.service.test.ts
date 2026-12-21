@@ -91,11 +91,11 @@ test("standard duel runs five set questions, uses their estimates, and draws des
     assert.ok(revealed.revealedQuestion?.provenance.source);
     assert.equal(revealed.submissions[duel.a]?.score?.total, 1);
     assert.equal(revealed.scores[duel.b]?.total, round + 1);
-    assert.equal(revealed.revealEndsAt! - revealed.revealStartedAt!, 30_000);
+    assert.equal(revealed.revealEndsAt! - revealed.revealStartedAt!, 60_000);
     if (round === 0) {
       assert.ok(skipReveal(duel.roomId, duel.a, events).ok);
       assert.equal(skipReveal(duel.roomId, duel.a, events).ok, false);
-      time.tick(29_999);
+      time.tick(59_999);
       assert.equal(duel.state().phase, "REVEAL");
       time.tick(1);
     } else duel.skip();
@@ -192,12 +192,13 @@ test("same-seat reconnect preserves a private draft, lock and question/reveal ti
   time.tick(1000);
   assert.ok(disconnectSocket("guest-new"));
   assert.ok(pauseForDisconnect(duel.roomId, duel.b, events));
+  assert.equal(duel.state().pause!.expiresAt - Date.now(), 30_000);
   assert.equal(duel.state().revealedQuestion?.answer, 0);
   time.tick(5000);
   assert.ok(reconnectRoom(duel.roomId, duel.guest.reconnectToken, "guest-newer").ok);
   assert.ok(resumeAfterReconnect(duel.roomId, events));
   assert.equal(duel.state().revealEndsAt, revealEndsAt + 5000);
-  time.tick(28_999);
+  time.tick(58_999);
   assert.equal(duel.state().phase, "REVEAL");
   time.tick(1);
   assert.equal(duel.state().phase, "COUNTDOWN");

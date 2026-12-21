@@ -10,6 +10,7 @@ export default function AuthPanel() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  if (!configured) return null;
   if (loading) return <span className="text-xs text-muted">checking account…</span>;
   if (user)
     return (
@@ -35,7 +36,7 @@ export default function AuthPanel() {
         <LogIn size={14} /> sign in
       </button>
       {open && (
-        <div className="panel absolute right-0 top-12 z-40 w-80 p-5 shadow-2xl">
+        <div className="panel absolute right-0 top-12 z-40 w-80 max-w-[calc(100vw-2rem)] p-5 shadow-2xl">
           <div className="flex items-start justify-between">
             <div>
               <p className="eyebrow text-gold">optional account</p>
@@ -45,11 +46,6 @@ export default function AuthPanel() {
               <X size={15} />
             </button>
           </div>
-          {!configured ? (
-            <p className="mt-4 text-sm leading-6 text-muted">
-              Supabase Auth is not configured on this deployment. Guest play works without it.
-            </p>
-          ) : (
             <form
               className="mt-4 space-y-3"
               onSubmit={async (event) => {
@@ -67,6 +63,7 @@ export default function AuthPanel() {
                 id="auth-email"
                 className="field"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
@@ -78,6 +75,7 @@ export default function AuthPanel() {
                 id="auth-password"
                 className="field"
                 type="password"
+                autoComplete={mode === "signin" ? "current-password" : "new-password"}
                 minLength={6}
                 required
                 value={password}
@@ -102,7 +100,6 @@ export default function AuthPanel() {
                 {mode === "signin" ? "Need an account? Create one" : "Already have an account? Sign in"}
               </button>
             </form>
-          )}
         </div>
       )}
     </div>

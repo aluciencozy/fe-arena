@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "./app.js";
+import { SoloStartSchema } from "../../../shared/domain.js";
+import { questionRepository } from "../services/question-bank.service.js";
+
+test("solo runs accept up to ten questions", () => {
+  const valid = (count: number) => SoloStartSchema.safeParse({ count, topicIds: ["recursion"] }).success;
+  assert.equal(valid(10), true);
+  assert.equal(valid(11), false);
+});
 
 const listen = async (app: ReturnType<typeof createApp>) => {
   const server = createServer(app);
@@ -28,7 +36,7 @@ test("health and readiness expose state without configuration details", async ()
     assert.deepEqual(await readiness.json(), {
       status: "ready",
       liveness: { status: "ok" },
-      questionBank: { status: "ready", mode: "in-memory-fallback", publishedQuestions: 10 },
+      questionBank: { status: "ready", mode: "in-memory-fallback", publishedQuestions: 50 },
       persistence: { status: "fallback", configured: false, guestGameplay: true, outbox: "not-configured" },
     });
   } finally {
@@ -118,6 +126,8 @@ test("security headers and exact CORS allowlist are applied", async () => {
   const { server, base } = await listen(createApp({ frontendOrigins: ["https://arena.example"] }));
   try {
     const allowed = await fetch(`${base}/api/topics`, { headers: { Origin: "https://arena.example" } });
+    const { topics } = await allowed.json();
+    for (const topic of topics) assert.equal(topic.questionCount, questionRepository.list([topic.id]).length);
     assert.equal(allowed.headers.get("access-control-allow-origin"), "https://arena.example");
     assert.equal(allowed.headers.get("x-content-type-options"), "nosniff");
     assert.equal(allowed.headers.get("x-frame-options"), "DENY");

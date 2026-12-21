@@ -66,8 +66,8 @@ export function RoomQuestion({
   }
 
   return (
-    <section className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <section className="stage-enter space-y-4">
+      <div className="sticky top-16 z-10 flex flex-wrap items-center justify-between gap-3 bg-ink py-2">
         <div>
           <p className="eyebrow text-gold">Question {match.roundIndex + 1} / {match.totalRounds}</p>
           <p className="mt-1 text-sm text-muted">{topic} · {answerLabels[question.type as keyof typeof answerLabels]}</p>
@@ -104,7 +104,7 @@ export function RoomQuestion({
           ) : (
             <div>
               <label htmlFor="room-answer" className="mb-2 block text-sm font-semibold">
-                Your answer{question.unit ? ` (${question.unit})` : ""}
+                Your answer{question.answerFormat === "numeric-sequence" ? " (space-separated numbers)" : question.unit ? ` (${question.unit})` : ""}
               </label>
               {question.type === "code-output" ? (
                 <textarea

@@ -120,6 +120,12 @@ test("failed readiness carries the warmup token through a page reload and requeu
   expect((await watch(page, "queue:join"))[0].payload).toEqual({ username: "QueueGuest", queueToken: "original" });
 });
 
+test("empty queue entry returns keyboard focus to the guest name", testTimeout, async (t) => {
+  const page = await openHome(t, { fillName: false });
+  await enterQueue(page);
+  await expect(page.getByLabel("Guest name")).toBeFocused(wait);
+});
+
 test("home groups guest actions in view with one validation message after interaction", testTimeout, async (t) => {
   const page = await openHome(t, { fillName: false });
   await expect(page.getByRole("heading", { name: "Foundation Exam practice" })).toBeVisible(wait);

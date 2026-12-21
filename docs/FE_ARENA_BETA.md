@@ -2,19 +2,19 @@
 
 **Goal:** A student who has finished CS1 can challenge a friend, find a public opponent, or practice alone for the UCF Foundation Exam. Winning depends on solving unfamiliar problems accurately. The beta must run for $0.
 
-## First milestone: two playable matches
+## First milestone: two playable matches (reviewed)
 
-Deliver 10 reviewed questions (4 C, 4 data structures/algorithms, 2 math) as two distinct five-question sets. Two guests must be able to join via an invitation link, complete both sets without repeats, inspect worked solutions and review their results. Demonstrate the experience in two isolated browser sessions. **Stop for Alex's difficulty and usability review before authoring the remaining 40.** The full beta checklist below applies at launch.
+The ten-question pilot passed the two-guest invitation, rematch and recap checks. Alex approved expansion to 50 after playing the pilot and requested one minute of shared review.
 
 ## Match rules
 
 - Guest entry from a shareable private room or public queue. The standard duel targets 8–12 minutes with scratch paper. Both players get the same five questions in the same order: two C, two data structures/algorithms and one math. No more than two multiple-choice items. No executable C.
 - The server chooses questions, owns deadlines and locks, grades submissions and computes results. Avoid recent repeats for both players where the pool permits. Never repeat an item within a match or silently fill gaps with unreviewed content.
-- Set each question's time from its estimated solve time. Initial calibration: roughly 90 seconds on average per question plus up to 30 seconds of shared review. Adjust after the pilot. A first submission never changes the other player's deadline.
+- Set each question's time from its estimated solve time. Initial calibration: roughly 90 seconds on average per question plus up to 60 seconds of shared review. A first submission never changes the other player's deadline.
 - Players may edit until **Lock In**. Show the draft saved by the server. Saving checks format only and must reveal no correctness information. Clearing or invalidating a draft clears the saved answer. Ignore stale updates. Explicit lock is final; at timeout grade the latest valid saved draft, otherwise mark unanswered. Reject late changes. Zero is a valid numeric answer; blanks and booleans are not.
 - Never send an opponent's draft, either player's correctness, the solution, or score changes before both lock or time expires. Preserve the same guest seat, private draft, lock and remaining time through reconnect. Retain the 30-second active-match disconnect pause and safe expiry.
 - One point per correct answer. Wrong or unanswered earns zero. Equal totals draw, regardless of time. No speed bonuses or timing tiebreakers.
-- Reveal both answers, correct result, worked reasoning and relevant source links. Advance when both skip or after 30 seconds. End with a per-question recap including solutions.
+- Reveal both answers, correct result, worked reasoning and relevant source links. Advance when both skip or after 60 seconds. End with a per-question recap including solutions.
 - Public queue: after 20 seconds offer optional solo warmups without losing queue position. Exclude seen warmups from the upcoming duel; stop offering them before they would exhaust eligible sets. When paired, require both to confirm readiness. No silent bots. Verify cancellation, failed readiness and requeue without duplicate seats or stranded players.
 
 ## Content and grading

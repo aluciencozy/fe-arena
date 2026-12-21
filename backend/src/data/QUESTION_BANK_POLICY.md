@@ -8,7 +8,7 @@
 
 ## Publication and retirement
 
-Only the reviewed pilot set is eligible for new matches, warmups and solo practice. Existing rows and legacy fixtures remain available for history and tests. The server accepts the hosted copy only if the entire set matches the reviewed version. A paused, partial or stale database falls back to the bundled set. Never publish by toggling a flag on an unreviewed row.
+Only the 50 questions in the reviewed set (10 pilot and 40 production additions) are eligible for new matches, warmups and solo practice. Existing rows and legacy fixtures remain available for history and tests. The server accepts the hosted copy only if the entire set matches the reviewed version. A paused, partial or stale database falls back to the bundled set. Never publish by toggling a flag on an unreviewed row.
 
 ## Research boundary
 

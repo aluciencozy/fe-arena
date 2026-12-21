@@ -13,9 +13,13 @@ import {
 import { validateQuestionBank } from "../data/questions.js";
 import { pilotC } from "../data/pilot-c.js";
 import { pilotDSA, pilotMath } from "../data/pilot-dsa.js";
+import { productionC } from "../data/production-c.js";
+import { productionDSA } from "../data/production-dsa.js";
+import { productionMath } from "../data/production-math.js";
 
 const reviewedQuestions = validateQuestionBank(
-  [...pilotC, ...pilotDSA, ...pilotMath].map((q) => ({ version: 1, ...q })),
+  [...pilotC, ...pilotDSA, ...pilotMath, ...productionC, ...productionDSA, ...productionMath]
+    .map((q) => ({ version: 1, ...q })),
 );
 
 const LEGACY_C_CODE: Record<string, string> = {

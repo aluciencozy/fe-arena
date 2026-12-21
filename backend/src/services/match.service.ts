@@ -76,6 +76,7 @@ type MatchRecord = {
   idempotencyKey: string;
   startedAt: number;
   questions: Question[];
+  playedQuestionIds: Set<string>;
   drafts: Map<string, OwnDraft>;
   roundResponseMs: Record<number, Record<string, number>>;
   terminalPersistence: "idle" | "pending" | "persisted";
@@ -259,6 +260,7 @@ export const ensureMatch = (roomId: string, avoid: readonly string[] = []) => {
     idempotencyKey: matchId,
     startedAt: Date.now(),
     questions: selectDuel(`${roomId}:${metadata.hostSeatId}`, avoid),
+    playedQuestionIds: new Set(),
     drafts: new Map(),
     roundResponseMs: {},
     terminalPersistence: "idle",
@@ -297,6 +299,7 @@ const startQuestion = (roomId: string, events: MatchEvents) => {
   clearTimer(record);
   const now = Date.now();
   const duration = questionTimerMs(record, question);
+  record.playedQuestionIds.add(question.id);
   record.state.phase = "QUESTION";
   record.state.countdownEndsAt = null;
   record.state.question = publicQuestion(question);
@@ -527,13 +530,17 @@ export const requestRematch = (roomId: string, seatId: string, events: MatchEven
     return { ok: true as const };
   }
 
-  const previousQuestionIds = record.questions.map((question) => question.id);
-  const questions = selectDuel(randomUUID(), previousQuestionIds);
+  const seed = randomUUID();
+  let questions = selectDuel(seed, [...record.playedQuestionIds]);
+  // The selector's avoid list is soft. Overlap means there is no fully fresh duel left.
+  const cycleExhausted = questions.some((question) => record.playedQuestionIds.has(question.id));
+  if (cycleExhausted) questions = selectDuel(seed, record.questions.map((question) => question.id));
   if (questions.length !== record.state.config.roundCount) {
     record.state.rematchRequests = makeRematchRequests(roomId);
     emit(record, events);
     return { ok: false as const, error: "There are not enough reviewed questions for a rematch." };
   }
+  if (cycleExhausted) record.playedQuestionIds.clear();
   record.questions = questions;
   record.drafts.clear();
   record.state.phase = "REMATCH";

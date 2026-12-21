@@ -55,6 +55,9 @@ test("console output preserves punctuation, case, signs, and internal line break
 test("short answers keep numeric signs and C tokens intact while allowing whitespace", () => {
   const sequence = question({ type: "short-answer", answerFormat: "numeric-sequence", answers: ["-2 3 5"] });
   assert.equal(grade(sequence, " \t-2   3 5 "), true);
+  assert.equal(grade(sequence, "-02 3.0 +5"), true);
+  assert.equal(grade(sequence, "-2 3 5 0"), false);
+  assert.equal(grade(sequence, "-2 3 5.01"), false);
   assert.equal(grade(sequence, "2 3 5"), false);
   assert.equal(grade(sequence, "-2, 3, 5"), false);
   assert.equal(grade(sequence, "-2 5 3"), false);

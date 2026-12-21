@@ -3,7 +3,7 @@ import { z } from "zod";
 /** Stable identifiers shared by the question bank, API, and future account-backed stores. */
 export const TOPICS = [
   { id: "arrays-memory", label: "Arrays and C memory" },
-  { id: "linked-lists", label: "Singly linked lists" },
+  { id: "linked-lists", label: "Linked lists" },
   { id: "stacks", label: "Stacks" },
   { id: "queues", label: "Queues" },
   { id: "binary-trees", label: "Binary trees and BSTs" },
@@ -432,6 +432,13 @@ export const gradeQuestion = (question: Question, attempt: QuestionAttempt): boo
   }
   if (question.type === "short-answer") {
     if (typeof attempt.answer !== "string") return false;
+    if (question.answerFormat === "numeric-sequence") {
+      const values = normalizeWhitespace(attempt.answer).split(" ").map(readNumber);
+      return question.answers.some((answer) => {
+        const expected = normalizeWhitespace(answer).split(" ");
+        return expected.length === values.length && expected.every((token, i) => readNumber(token) === values[i]);
+      });
+    }
     const normalize = question.answerFormat
       ? normalizeWhitespace
       : (value: string) => normalizeWhitespace(value).toLocaleLowerCase("en-US");
@@ -457,7 +464,7 @@ export const DEFAULT_QUESTION_TIMER_SECONDS = 300;
 export const PUBLIC_QUESTION_SECONDS = DEFAULT_QUESTION_TIMER_SECONDS;
 export const PUBLIC_QUEUE_MAX_WAIT_SECONDS = 300;
 export const PAUSE_SECONDS = 30;
-export const REVEAL_SECONDS = 30;
+export const REVEAL_SECONDS = 60;
 export const DEFAULT_ROUND_COUNT = 5;
 export const MAX_ROUND_COUNT = 5;
 
@@ -579,7 +586,7 @@ export const SoloStartSchema = z.union([
   z.strictObject({ retryIds: z.array(QuestionAttemptSchema.shape.questionId).min(1).max(50) }),
   z.object({
     topicIds: z.array(TopicIdSchema).min(1).max(TOPICS.length),
-    count: z.number().int().min(1).max(MAX_ROUND_COUNT).default(DEFAULT_ROUND_COUNT),
+    count: z.number().int().min(1).max(10).default(DEFAULT_ROUND_COUNT),
   }),
 ]);
 export const AuthUpdateSchema = z.object({ accessToken: z.string().max(8192).nullable() });

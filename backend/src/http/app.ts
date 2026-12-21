@@ -96,7 +96,10 @@ export const createApp = (options: AppOptions = {}): Express => {
     response.json({ name: "FE Arena", disclaimer: "Unofficial study tool; not affiliated with UCF." }),
   );
   app.get("/api/topics", (_request, response) =>
-    response.json({ topics: TOPICS.filter(({ id }) => questionRepository.list([id]).length > 0) }),
+    response.json({
+      topics: TOPICS.map((topic) => ({ ...topic, questionCount: questionRepository.list([topic.id]).length }))
+        .filter(({ questionCount }) => questionCount > 0),
+    }),
   );
   app.get("/api/question-bank", (_request, response) =>
     response.json({

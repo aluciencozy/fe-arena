@@ -117,13 +117,13 @@ export function QueueWarmup({ available }: { available: boolean }) {
                   onChange={() => setValue(option.id)}
                   className="shrink-0"
                 />
-                <span className="min-w-0 break-words">{option.label}</span>
+                <span className="min-w-0 break-words">{option.id.toUpperCase()}. {option.label}</span>
               </label>
             ))}
           </fieldset>
         ) : (
           <>
-            <label htmlFor="queue-answer" className="block text-sm">Your answer{question.unit ? ` (${question.unit})` : ""}</label>
+            <label htmlFor="queue-answer" className="block text-sm">Your answer{question.answerFormat === "numeric-sequence" ? " (space-separated numbers)" : question.unit ? ` (${question.unit})` : ""}</label>
             {question.type === "code-output" ? (
               <textarea id="queue-answer" className="field" rows={3} maxLength={4096} value={value}
                 onChange={(event) => setValue(event.target.value)} disabled={disabled} />

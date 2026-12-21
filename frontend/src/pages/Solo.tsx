@@ -5,7 +5,7 @@ import { AppSettings } from "@/components/AppSettings";
 import { QuestionPrompt } from "@/components/QuestionPrompt";
 import { connectSocket, scheduleSocketDisconnect, socket, socketUrl } from "@/lib/socket";
 import { socketConnectionErrorMessage, socketDisconnectedMessage } from "@/lib/socket-errors";
-import { readSoloRetryIds, saveSoloRetryIds, updateSoloRetryIds } from "@/lib/solo-retry";
+import { readSoloRetryIds, saveSoloRetryIds, SOLO_RETRY_KEY, updateSoloRetryIds } from "@/lib/solo-retry";
 import {
   DEFAULT_ROUND_COUNT,
   topicLabel,
@@ -17,7 +17,9 @@ import {
   type TopicId,
 } from "../../../shared/domain";
 
-type Topic = { id: TopicId; label: string };
+const PRACTICE_COUNTS = [1, DEFAULT_ROUND_COUNT, 10];
+
+type Topic = { id: TopicId; label: string; questionCount: number };
 type SoloStartRequest = ReturnType<typeof SoloStartSchema.parse>;
 type SoloState = ReturnType<typeof SoloStateSchema.parse>;
 type SoloResult = NonNullable<SoloState["result"]>;
@@ -25,6 +27,7 @@ type SoloResult = NonNullable<SoloState["result"]>;
 export default function Solo() {
   const [topics, setTopics] = useState<Topic[] | null>(null);
   const [topicId, setTopicId] = useState<TopicId | "">("");
+  const [preferredCount, setPreferredCount] = useState(DEFAULT_ROUND_COUNT);
   const [topicLoadAttempt, setTopicLoadAttempt] = useState(0);
   const [topicError, setTopicError] = useState(false);
   const [state, setState] = useState<SoloState | null>(null);
@@ -94,6 +97,12 @@ export default function Solo() {
       setPending(false);
       setError(typeof payload === "string" ? payload : (payload.message ?? "Something went wrong."));
     };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== SOLO_RETRY_KEY && event.key !== null) return;
+      savedIds.current = readSoloRetryIds();
+      setRetryIds(savedIds.current);
+    };
+    window.addEventListener("storage", onStorage);
     socket.on("solo:state", onState);
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
@@ -101,6 +110,7 @@ export default function Solo() {
     socket.on("server:error", onError);
     connectSocket();
     return () => {
+      window.removeEventListener("storage", onStorage);
       socket.off("solo:state", onState);
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
@@ -121,12 +131,14 @@ export default function Solo() {
     emit();
   };
   const startRun = (request: SoloStartRequest) => send(() => socket.emit("solo:start", request));
-  const startTopics = (topicIds: TopicId[]) => startRun({ topicIds, count: DEFAULT_ROUND_COUNT });
+  const startTopics = (topicIds: TopicId[], count = DEFAULT_ROUND_COUNT) => startRun({ topicIds, count });
   const busy = pending || connection !== "connected";
   const question = state?.question;
   const revealed = state?.revealedQuestion;
   const stageTopic = (question ?? revealed)?.topicId;
-  const selectedIds = topicId ? [topicId] : topics?.map(({ id }) => id) ?? [];
+  const selectedTopics = topics?.filter(({ id }) => !topicId || id === topicId) ?? [];
+  const available = selectedTopics.reduce((total, topic) => total + topic.questionCount, 0);
+  const selectedCount = Math.min(preferredCount, available);
 
   return (
     <div className="min-h-screen bg-ink text-cream">
@@ -156,22 +168,56 @@ export default function Solo() {
         {!state && (
           <section aria-labelledby="solo-title">
             <h1 id="solo-title" className="text-2xl font-semibold">Solo practice</h1>
-            <div className="panel mt-6 p-4 sm:p-6">
-              <label className="field-label block" htmlFor="solo-topic">Topic</label>
-              <select
-                id="solo-topic"
-                className="field mt-2 font-mono text-sm"
-                value={topicId}
-                onChange={(event) => setTopicId(topics?.find(({ id }) => id === event.target.value)?.id ?? "")}
-                disabled={!topics?.length}
-              >
-                <option value="">All topics</option>
-                {topics?.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-              </select>
+            <form className="panel mt-6 p-5 sm:p-6" onSubmit={(event) => {
+              event.preventDefault();
+              if (selectedCount > 0) startTopics(selectedTopics.map(({ id }) => id), selectedCount);
+            }}>
+              <div className="grid gap-5 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] sm:gap-6">
+                <div>
+                  <label className="field-label mb-2 block" htmlFor="solo-topic">Topic</label>
+                  <select
+                    id="solo-topic"
+                    className="field font-mono text-sm"
+                    value={topicId}
+                    onChange={(event) => setTopicId(topics?.find(({ id }) => id === event.target.value)?.id ?? "")}
+                    disabled={!topics?.length}
+                    aria-describedby={available > 0 ? "solo-topic-availability" : undefined}
+                  >
+                    <option value="">All topics</option>
+                    {topics?.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                  </select>
+                  {available > 0 && (
+                    <p id="solo-topic-availability" className="mt-2 text-xs text-muted">
+                      {available} {available === 1 ? "question" : "questions"} available
+                    </p>
+                  )}
+                </div>
+                {available > 0 && (
+                  <fieldset className="min-w-0">
+                    <legend className="field-label mb-2">Questions</legend>
+                    <div className="grid grid-cols-3 gap-2">
+                      {PRACTICE_COUNTS.map((preset, index) => {
+                        // Keep the first preset that reaches the whole topic; larger ones would duplicate it.
+                        if (index > 0 && PRACTICE_COUNTS[index - 1] >= available) return null;
+                        const count = Math.min(preset, available);
+                        return (
+                          <label key={preset} className="relative cursor-pointer">
+                            <input className="peer sr-only" type="radio" name="solo-count" value={count}
+                              checked={count === selectedCount} onChange={() => setPreferredCount(preset)} />
+                            <span className="flex min-h-11 items-center justify-center rounded-md border bg-ink px-2 font-mono text-sm text-cream/75 tabular-nums hover:bg-gold/5 hover:text-cream peer-checked:border-gold! peer-checked:bg-gold/10 peer-checked:font-semibold peer-checked:text-gold peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-gold">
+                              {count}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+                )}
+              </div>
               {topicError ? (
                 <div className="mt-3 flex flex-wrap items-center gap-3">
                   <p className="text-sm text-muted" role="alert">Practice topics could not load.</p>
-                  <button className="button button-ghost" onClick={() => {
+                  <button className="button button-ghost" type="button" onClick={() => {
                     setTopicError(false);
                     setTopicLoadAttempt((previous) => previous + 1);
                   }}>Reload topics</button>
@@ -182,13 +228,13 @@ export default function Solo() {
                 <p className="mt-3 text-sm text-muted">No practice topics are available.</p>
               ) : null}
               <button
-                className="button button-primary mt-4"
-                disabled={busy || !selectedIds.length}
-                onClick={() => startTopics(selectedIds)}
+                className="button button-primary mt-5 w-full sm:w-auto"
+                type="submit"
+                disabled={busy || !selectedCount}
               >
                 Start practice <ArrowRight size={16} aria-hidden="true" />
               </button>
-            </div>
+            </form>
           </section>
         )}
 
@@ -284,7 +330,8 @@ const QuestionForm = ({ question, busy, submit }: {
   submit: (answer: string) => void;
 }) => {
   const [answer, setAnswer] = useState("");
-  const answerLabel = question.unit ? `Answer (${question.unit})` : "Your answer";
+  const answerLabel = question.answerFormat === "numeric-sequence" ? "Your answer (space-separated numbers)"
+    : question.unit ? `Answer (${question.unit})` : "Your answer";
 
   return (
     <article className="panel p-4 sm:p-7">

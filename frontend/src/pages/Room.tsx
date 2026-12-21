@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useLayoutEffect, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Copy, MessageCircle, Send, WifiOff, X } from "lucide-react";
 import { DeadlineTimer } from "@/components/DeadlineTimer";
@@ -66,6 +66,9 @@ function JoinedRoom({ roomId, name }: { roomId: string; name: string }) {
   const inLobby = match && ["LOBBY", "SETUP", "READY", "REMATCH"].includes(match.phase);
   const privateRoom = match?.source !== "public";
   const connected = api.connection === "connected";
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0);
+  }, [match?.phase, match?.roundIndex]);
 
   const leave = () => {
     const confirmation = connected
@@ -95,10 +98,14 @@ function JoinedRoom({ roomId, name }: { roomId: string; name: string }) {
         <div className="mx-auto flex h-16 max-w-4xl items-center gap-2 px-4 sm:gap-4 sm:px-6">
           <button className="icon-button shrink-0" onClick={leave} aria-label="Leave room"><ArrowLeft size={17} /></button>
           <div className="min-w-0 flex-1">
-            <p className="eyebrow">{privateRoom ? "Private duel" : "Public duel"}</p>
+            {activeMatch && seatId && opponent ? (
+              <p className="text-sm font-semibold text-gold" aria-label="Duel score" role="status">
+                You {match.scores[seatId]?.correct ?? 0} : {match.scores[opponent.seatId]?.correct ?? 0} Opponent
+              </p>
+            ) : <p className="eyebrow">{privateRoom ? "Private duel" : "Public duel"}</p>}
             <p className="truncate text-sm text-muted">{selfName} vs {opponent?.name ?? "open seat"}</p>
           </div>
-          {privateRoom && (
+          {privateRoom && !activeMatch && (
             <button
               className="code-pill shrink-0"
               type="button"
@@ -145,10 +152,9 @@ function JoinedRoom({ roomId, name }: { roomId: string; name: string }) {
             copyInvite={() => void copy(new URL(`/room/${roomId}`, window.location.origin).href, "Invite link")}
           />
         ) : match.phase === "COUNTDOWN" ? (
-          <section className="panel space-y-4 p-5 sm:p-8">
-            <h1 className="text-2xl font-semibold">Get your scratch paper ready</h1>
-            <p className="text-muted">Question {match.roundIndex + 1} of {match.totalRounds} starts in:</p>
-            <DeadlineTimer deadline={match.countdownEndsAt} urgentAfter={0} />
+          <section className="stage-enter space-y-4 py-16 text-center">
+            <h1 className="text-xl font-semibold">Question {match.roundIndex + 1} of {match.totalRounds}</h1>
+            <DeadlineTimer deadline={match.countdownEndsAt} urgentAfter={0} className="text-4xl font-bold text-gold" showIcon={false} />
           </section>
         ) : match.phase === "QUESTION" && match.question ? (
           <RoomQuestion
@@ -192,10 +198,10 @@ function Lobby({
 }) {
   const selfReady = Boolean(match.ready[seatId]);
   return (
-    <section className="panel p-5 sm:p-8">
+    <section className="panel stage-enter p-5 sm:p-8">
       <p className="eyebrow">{match.phase === "REMATCH" ? "Rematch" : "Lobby"}</p>
-      <h1 className="mt-2 text-3xl font-semibold">Standard duel</h1>
-      <p className="mt-3 text-muted">Five questions on C, data structures, algorithms and math. Set aside 8–12 minutes and have scratch paper ready.</p>
+      <h1 className="mt-2 text-2xl font-semibold">Standard duel</h1>
+      <p className="mt-3 text-sm text-muted">Five questions · C, data structures, algorithms and math</p>
       {match.source === "private" && (
         <button className="button button-ghost mt-4" onClick={copyInvite}><Copy size={16} /> Copy invite link</button>
       )}
@@ -206,7 +212,6 @@ function Lobby({
           status={!opponent ? "Waiting for a guest" : !opponent.connected ? "Disconnected" : match.ready[opponent.seatId] ? "Ready" : "Not ready"}
         />
       </div>
-      <p className="mb-3 text-sm text-muted">The duel starts when both players are ready.</p>
       <button className="button button-primary w-full sm:w-auto" disabled={!opponent?.connected} onClick={onReady}>
         {selfReady ? "Unready" : "Ready up"}
       </button>
@@ -218,7 +223,7 @@ function SeatStatus({ name, status }: { name: string; status: string }) {
   return (
     <div className="min-w-0 rounded-lg border border-line bg-ink px-4 py-3">
       <p className="break-words font-medium">{name}</p>
-      <p className="text-sm text-muted">{status}</p>
+      <p className={status === "Ready" ? "stage-enter text-sm text-green-300" : "text-sm text-muted"}>{status}</p>
     </div>
   );
 }

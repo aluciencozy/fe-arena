@@ -7,8 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -17,10 +17,14 @@ jobs:
       - run: npm ci --prefix backend
       - run: npm ci --prefix frontend
       - run: npm run ci
-      - name: Play two guest matches against the production build
+      - name: Verify production duels and browser interactions
         run: |
-          npm start --prefix backend &
-          npm run preview --prefix frontend -- --port 5173 --strictPort &
+          export CHROMIUM_BIN=$(which google-chrome)
+          FRONTEND_ORIGINS=http://localhost:5173,http://localhost:5174 npm start --prefix backend &
+          npm run preview --prefix frontend -- --port 5174 --strictPort &
+          npm run dev --prefix frontend -- --port 5173 --strictPort &
           curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:3001/readyz
           curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:5173/ -o /dev/null
-          CHROMIUM_BIN=$(which google-chrome) node frontend/scripts/duel-smoke.mjs
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:5174/ -o /dev/null
+          ROOM_TEST_ORIGIN=http://localhost:5174 node frontend/scripts/duel-smoke.mjs
+          node --test frontend/scripts/*.test.mjs

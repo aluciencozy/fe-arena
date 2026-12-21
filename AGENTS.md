@@ -34,7 +34,7 @@ Behavioral guidelines and essential project context for FE Arena. Bias toward ca
 
 FE Arena is an unofficial UCF Computer Science Foundation Exam study tool, not affiliated with UCF. The stack is React/Vite, Node/Express, Socket.IO, and optional Supabase Auth/persistence. Live room, match, queue, solo, and reconnect state is in memory; account history has optional server-backed persistence with an in-memory fallback.
 
-Follow [the beta spec](docs/FE_ARENA_BETA.md). The first milestone is two playable, disjoint five-question duels. Hold at ten reviewed questions until Alex reviews the pilot. Keep the UI sparse: readable JetBrains Mono, clear actions, no filler. Compiler execution belongs exclusively in the opt-in solo sandbox.
+Follow [the beta spec](docs/FE_ARENA_BETA.md). Preserve the reviewed 50-question rotation (20 C, 20 data structures/algorithms, 10 math), 60-second reviews and separate 30-second reconnect pause. Keep the UI sparse: readable JetBrains Mono, clear actions, reduced-motion support, no filler. Compiler execution belongs exclusively in the opt-in solo sandbox.
 
 ### Working as a team
 
@@ -56,7 +56,7 @@ Defaults are frontend `http://localhost:5173` and backend `http://localhost:3001
 ## Authoritative locations
 
 - Domain contracts and pure grading: `shared/domain.ts`.
-- Beta content: `backend/src/data/pilot-*.ts`; publication rules: `backend/src/data/QUESTION_BANK_POLICY.md`; selection: `backend/src/services/pilot.ts`. The legacy bank is for history and tests.
+- Reviewed content: `backend/src/data/{pilot,production}-*.ts`; publication rules: `backend/src/data/QUESTION_BANK_POLICY.md`; selection: `backend/src/services/pilot.ts`. The legacy bank is for history and tests.
 - Browser coding fixtures: `shared/coding-problems.ts`; Supabase question loading: `backend/src/services/question-bank.service.ts`.
 - Match state/deadlines/scoring, stable seats/reconnect, and FIFO queue: `backend/src/services/{match,room,queue}.service.ts`.
 - Validated socket events and server-verified Auth: `backend/src/sockets/handlers.ts` and `backend/src/services/auth.service.ts`.

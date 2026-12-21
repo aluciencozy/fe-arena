@@ -196,6 +196,23 @@ test("leaving an active room offline explains that forfeit cannot be sent", test
   assert.equal((await page.evaluate(requestLog)).some(({ event }) => event === "room:leave"), false);
 });
 
+test("mobile results start above the fold after scrolling through a long review", testTimeout, async (t) => {
+  const page = await openRoom(t, { name: "One" });
+  const reviewed = {
+    ...question, answer: 0, explanation: "Worked calculation. ".repeat(100), assumptions: [],
+    provenance: { source: officialSource, note: "Exam" },
+  };
+  const history = Array.from({ length: 5 }, (_, i) => ({ round: i + 1, question: reviewed, submissions }));
+  await admit(page, snapshot({
+    phase: "REVEAL", question: null, revealedQuestion: reviewed, revealEndsAt: Date.now() + 60_000, history,
+  }));
+  await page.getByRole("button", { name: "Skip review" }).scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(100);
+  await send(page, "match:state", snapshot({ phase: "RESULTS", question: null, endReason: "completed", history }));
+  await expect(page.getByRole("heading", { name: "Draw" })).toBeVisible(timeout);
+  await expect.poll(() => page.evaluate(() => window.scrollY), timeout).toBe(0);
+});
+
 test("reveal and final review show solutions and official links with accuracy-only scoring", testTimeout, async (t) => {
   const page = await openRoom(t, { name: "One", width: 1100 });
   await expect.poll(() => page.evaluate(requestLog), timeout).toContainEqual({
@@ -212,10 +229,12 @@ test("reveal and final review show solutions and official links with accuracy-on
   };
   const round = { round: 1, question: reviewed, submissions: answers };
   await admit(page, snapshot({
-    phase: "REVEAL", question: null, revealedQuestion: reviewed, revealEndsAt: Date.now() + 30_000,
+    phase: "REVEAL", question: null, revealedQuestion: reviewed, revealEndsAt: Date.now() + 60_000,
     submissions: answers, history: [round],
   }));
   const official = page.getByRole("link", { name: "Official exam source" });
+  await expect(page.getByLabel("Duel score")).toHaveText("You 0 : 0 Opponent", timeout);
+  await expect(page.getByRole("timer")).toHaveAccessibleName(/^(59|60) seconds remaining$/, timeout);
   await expect(official).toHaveAttribute("href", officialSource, timeout);
   await expect(page.getByText(reviewed.explanation)).toBeVisible(timeout);
   await expect(page.getByText("Fall 2025, Section A, Problem 1", { exact: false })).toBeVisible(timeout);
@@ -229,4 +248,11 @@ test("reveal and final review show solutions and official links with accuracy-on
   await expect(page.getByText(/speed/i)).toHaveCount(0);
   await page.locator("summary").click(timeout);
   await expect(official).toBeVisible(timeout);
+  await send(page, "match:state", snapshot({
+    phase: "RESULTS", question: null, endReason: "completed", winnerSeatId: "other",
+    history: [round, { ...round, round: 2, question: { ...reviewed, id: "q-beta-m-2" }, submissions }],
+  }));
+  await page.getByRole("button", { name: "Save 1 missed for solo" }).click(timeout);
+  await expect(page.getByText("Saved for solo practice")).toBeVisible(timeout);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("fe-arena:solo-retry:v1")))).toEqual(["q-beta-m-2"]);
 });

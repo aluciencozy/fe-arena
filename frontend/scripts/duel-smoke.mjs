@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 
 const origin = process.env.ROOM_TEST_ORIGIN ?? "http://localhost:5173";
+const matches = process.env.FULL_BANK === "1" ? 10 : 2;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
 const failures = [];
 const seen = new Set();
@@ -33,13 +34,13 @@ try {
   await guest.goto(host.url());
   await guest.getByLabel(/guest name/i).fill("Kim");
   await button(guest, /join room/i).click();
-  for (let match = 1; match <= 2; match++) {
+  for (let match = 1; match <= matches; match++) {
     await both((page) => button(page, /^ready up$/i).click());
     for (let round = 1; round <= 5; round++) {
       await both((page) => button(page, /^lock in$/i).waitFor());
       const prompt = await host.locator("article h1").innerText();
       assert.equal(await guest.locator("article h1").innerText(), prompt);
-      assert.ok(!seen.has(prompt), "question repeated across pilot sets");
+      assert.ok(!seen.has(prompt), "question repeated across matches");
       seen.add(prompt);
       await both(fit);
       await fill(host);
@@ -55,17 +56,21 @@ try {
       await button(guest, /^lock in$/i).click();
       await both(async (page) => {
         await page.getByText(/worked reasoning/i).first().waitFor();
+        await expect(page.getByRole("timer")).toHaveAccessibleName(/^(5[5-9]|60) seconds remaining$/);
         await expect(page.locator('a[href*="cs.ucf.edu"]')).toHaveCount(1);
         await fit(page);
       });
       console.log(`Duel ${match}, round ${round}: ${prompt.slice(0, 55)}`);
+      // Verify that both clocks advance, keeping extended runs within the submission rate limit.
+      if (matches === 10) await both((page) =>
+        expect(page.getByRole("timer")).toHaveAccessibleName(/^5[5-7] seconds remaining$/));
       await both((page) => button(page, /^skip review$/i).click());
     }
     await both(async (page) => {
       await page.getByRole("heading", { name: "Draw" }).waitFor();
       await expect(page.locator("details")).toHaveCount(5);
     });
-    if (match === 1) await both((page) => button(page, /^rematch$/i).click());
+    if (match < matches) await both((page) => button(page, /^rematch$/i).click());
   }
   assert.deepEqual(failures, []);
   console.log(`PASS: ${seen.size} unique questions, two guests, draft restore, reviews, draws, no compiler.`);
