@@ -96,6 +96,42 @@ test("refresh retries the same seat while the previous connection closes", testT
   await expect(page.getByRole("button", { name: "Lock in" })).toBeVisible(timeout);
 });
 
+test("duel lineup carries both knights into the scoreboard and splits desktop code from input", testTimeout, async (t) => {
+  const page = await openRoom(t, { name: "One", width: 1280 });
+  await admit(page, snapshot({ phase: "LOBBY", question: null }));
+  await expect(page.locator("main .knight")).toHaveCount(2, timeout);
+  await page.getByRole("button", { name: "Ready up" }).click(timeout);
+  await expect.poll(() => page.evaluate(requestLog), timeout).toContainEqual({ event: "match:ready", payload: undefined });
+  await send(page, "match:state", snapshot({
+    question: { ...question, type: "code-output", code: "int i = 1;" },
+    submissions: { ...submissions, other: { ...submissions.other, submitted: true } },
+  }));
+  await expect(page.locator("header .knight")).toHaveCount(2, timeout);
+  await expect(page.locator("header")).toContainText("Locked", timeout);
+  const code = await page.locator("pre").boundingBox();
+  const answer = await page.locator("#room-answer").boundingBox();
+  assert.ok(answer.x > code.x + code.width);
+});
+
+test("chat clears the scoreboard, keeps desktop answers accessible and follows messages", testTimeout, async (t) => {
+  const page = await openRoom(t, { name: "One", width: 1280 });
+  await admit(page, snapshot({ question: { ...question, type: "code-output", code: "int i = 1;" } }));
+  const toggle = page.getByRole("button", { name: "Toggle room chat" });
+  await toggle.click();
+  const panel = page.getByRole("complementary", { name: "Room chat" });
+  expect((await panel.boundingBox()).y).toBeGreaterThanOrEqual((await page.locator("header").boundingBox()).height);
+  const answer = await page.locator("#room-answer").boundingBox();
+  expect(answer.x + answer.width).toBeLessThanOrEqual((await panel.boundingBox()).x);
+  await expect(page.getByRole("textbox", { name: "Chat message" })).toBeFocused(timeout);
+  for (let i = 0; i < 22; i++) {
+    await send(page, "chat:message", { sender: "Two", type: "user", text: `Reply ${i}`, sentAt: Date.now() });
+  }
+  await expect(page.getByText("Reply 21")).toBeInViewport(timeout);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0, timeout);
+  await expect(toggle).toBeFocused(timeout);
+});
+
 test("a fresh phone guest can join through the invite link and copy it", testTimeout, async (t) => {
   const page = await openRoom(t);
   await page.getByRole("textbox", { name: "Guest name" }).fill("One", timeout);
@@ -249,6 +285,7 @@ test("reveal and final review show solutions and official links with accuracy-on
   await expect(page.getByRole("timer")).toHaveAccessibleName(/^(59|60) seconds remaining$/, timeout);
   await expect(official).toHaveAttribute("href", officialSource, timeout);
   await expect(page.getByText(reviewed.explanation)).toBeVisible(timeout);
+  await expect(page.getByText("+1", { exact: true }).first()).toBeVisible(timeout);
   await expect(page.getByText("Fall 2025, Section A, Problem 1", { exact: false })).toBeVisible(timeout);
   await send(page, "match:state", snapshot({
     phase: "RESULTS", question: null, endReason: "completed", winnerSeatId: null,
@@ -256,6 +293,7 @@ test("reveal and final review show solutions and official links with accuracy-on
     history: [round],
   }));
   await expect(page.getByRole("heading", { name: "Draw" })).toBeVisible(timeout);
+  await expect(page.locator("main .knight")).toHaveCount(2, timeout);
   await expect(page.getByText("One point per correct answer.")).toBeVisible(timeout);
   await expect(page.getByText(/speed/i)).toHaveCount(0);
   await page.locator("summary").click(timeout);

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
-import { DeadlineTimer } from "@/components/DeadlineTimer";
+import { CodeTrace } from "./CodeTrace";
+import { Check, LockKeyhole } from "lucide-react";
 import { QuestionPrompt } from "@/components/QuestionPrompt";
 import { nextDraftRevision } from "@/store/gameStore";
-import type { MatchPublicState, PublicQuestion, QuestionAttempt, RoomSeat, SavedDraft } from "@/types";
+import type { MatchPublicState, PublicQuestion, QuestionAttempt, SavedDraft } from "@/types";
 import { TOPICS } from "../../../../shared/domain";
 
 const answerLabels = {
@@ -27,12 +28,11 @@ function draftAnswer(question: PublicQuestion, value: string): string | number {
 }
 
 export function RoomQuestion({
-  match, question, seatId, opponent, onDraft, onLock,
+  match, question, seatId, onDraft, onLock,
 }: {
   match: MatchPublicState;
   question: PublicQuestion;
   seatId: string;
-  opponent?: RoomSeat;
   onDraft: (draft: QuestionAttempt & Pick<SavedDraft, "revision">) => void;
   onLock: (attempt: QuestionAttempt) => void;
 }) {
@@ -42,7 +42,6 @@ export function RoomQuestion({
   const savedAnswer = saved?.answer == null ? "" : String(saved.answer);
   const value = locked ? savedAnswer : (edit?.value ?? savedAnswer);
   const answer = draftAnswer(question, value);
-  const opponentLocked = Boolean(opponent && match.submissions[opponent.seatId]?.submitted);
   const invalid = answer === "" && value.trim() !== "";
   const saving = edit && edit.revision > (saved?.revision ?? 0) && (answer !== "" || savedAnswer !== "");
   const topic = TOPICS.find((item) => item.id === question.topicId)?.label ?? question.topicId;
@@ -66,18 +65,14 @@ export function RoomQuestion({
   }
 
   return (
-    <section className="stage-enter space-y-4">
-      <div className="sticky top-16 z-10 flex flex-wrap items-center justify-between gap-3 bg-ink py-2">
-        <div>
-          <p className="eyebrow text-gold">Question {match.roundIndex + 1} / {match.totalRounds}</p>
-          <p className="mt-1 text-sm text-muted">{topic} · {answerLabels[question.type as keyof typeof answerLabels]}</p>
-        </div>
-        <DeadlineTimer deadline={match.questionEndsAt} />
-      </div>
-      <article className="panel p-4 sm:p-8">
+    <section className={`stage-enter challenge ${question.code ? "has-code" : ""}`}>
+      <article>
+        <div className="problem">
+        <p className="mb-4 text-sm text-muted"><span className="text-gold">{topic}</span> · {answerLabels[question.type as keyof typeof answerLabels]}</p>
         <QuestionPrompt className="text-base font-medium leading-relaxed sm:text-[17px]" prompt={question.prompt} />
-        {question.code && <pre className="code-editor mt-5" aria-label="C code"><code>{question.code}</code></pre>}
-        <form className="mt-6 space-y-4" onSubmit={lock}>
+        {question.code && <CodeTrace code={question.code} />}
+        </div>
+        <form className="space-y-4" onSubmit={lock}>
           {question.type === "multiple-choice" ? (
             <fieldset className="min-w-0 space-y-2" disabled={locked}>
               <legend className="mb-2 text-sm font-semibold">Your answer</legend>
@@ -133,23 +128,22 @@ export function RoomQuestion({
               )}
             </div>
           )}
-          {!locked && (
-            <p id="room-draft-status" role="status" className="break-words text-sm text-muted">
-              {saving ? (answer === "" ? "Clearing saved draft…" : "Saving draft…")
-                : savedAnswer !== "" ? <>Saved draft: <span className="whitespace-pre-wrap font-mono">{question.options?.find((option) => option.id === savedAnswer)?.label ?? savedAnswer}</span></>
+          <div className="answer-actions">
+            <div id="room-draft-status" role="status" className="min-w-0 text-sm text-muted">
+              {locked ? "Waiting for reveal" :
+              saving ? (answer === "" ? "Clearing saved draft…" : "Saving draft…")
+                : savedAnswer !== "" ? <span className="flex items-center gap-1 text-green-300"><Check size={15} aria-hidden="true" />Saved draft<span className="sr-only">: {savedAnswer}</span></span>
                 : invalid ? invalidNotice
-                : "No draft saved yet."}
-            </p>
-          )}
-          <button type="submit" className="button button-primary w-full sm:w-auto" disabled={locked || answer === ""}>
+                : <span>No draft saved yet.</span>}
+            </div>
+          <button type="submit" className="button button-primary shrink-0" disabled={locked || answer === ""}>
+            <LockKeyhole size={15} aria-hidden="true" />
             {locked ? "Answer locked" : "Lock In"}
           </button>
+          </div>
+          {!locked && <p className="text-xs text-muted">Your saved draft counts when time runs out.</p>}
         </form>
       </article>
-      <div className="flex flex-wrap justify-between gap-2 text-sm text-muted">
-        <p>{opponentLocked ? "Opponent locked in." : "Opponent is answering."}</p>
-        <p>When time runs out, the last saved draft counts.</p>
-      </div>
     </section>
   );
 }
